@@ -305,8 +305,26 @@ impl CacheAwarePolicy {
         cache_salt: Option<&str>,
         stage: &'static str,
     ) -> Option<usize> {
+        self.select_worker_with_inputs_and_hint(
+            workers, tokens, model_id, lora_name, cache_salt, stage,
+        )
+        .map(|(index, _)| index)
+    }
+
+    /// Compare backend-effective prompts and return both the selected worker
+    /// index and an optional Peer-L1 hint URL when load shedding overrides a
+    /// warm cache or Prefix-Home owner.
+    pub fn select_worker_with_inputs_and_hint(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        tokens: KvRequestTokens<'_>,
+        model_id: Option<&str>,
+        lora_name: Option<&str>,
+        cache_salt: Option<&str>,
+        stage: &'static str,
+    ) -> Option<(usize, Option<String>)> {
         let prepared = self.prepare_selection(workers, tokens, model_id, lora_name, cache_salt);
-        self.select_prepared(workers, prepared.as_ref(), stage, false)
+        self.select_prepared_with_hint(workers, prepared.as_ref(), stage, false)
     }
 
     /// Record a prompt on a worker that was chosen without a cache decision,

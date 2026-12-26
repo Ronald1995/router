@@ -41,7 +41,7 @@ pub use kv_aware::{
     WorkerTokenInputs,
 };
 pub(crate) use kv_aware::{
-    register_kv_target_for_policy, select_with_kv_observation,
+    register_kv_target_for_policy, select_with_kv_observation, select_with_kv_observation_and_hint,
     select_with_kv_observation_and_history, CompletionHistoryRequest, HistoryObservation,
     HistoryPlugin, ObservedKvSelection, ObservedPrefillWork, QualifiedKvInput, SelectionIdentity,
     ValidatedWorkPrices,

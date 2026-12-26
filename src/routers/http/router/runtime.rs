@@ -26,6 +26,7 @@ pub(super) struct WorkerAttempt {
     pub load: RequestLoadGuard,
     pub decision_trace: Option<KvDecisionTrace>,
     pub history: Option<HistoryObservation>,
+    pub peer_hint: Option<String>,
 }
 
 pub(super) fn dispatch_span(trace: Option<&KvDecisionTrace>) -> tracing::Span {
@@ -44,6 +45,7 @@ impl WorkerAttempt {
             worker,
             kv_receipt,
             history,
+            peer_hint,
         } = selection;
         let (kv_receipt, decision_trace) = kv_receipt
             .map(|(receipt, prediction, trace)| ((receipt, prediction), trace))
@@ -58,6 +60,7 @@ impl WorkerAttempt {
             load,
             decision_trace,
             history,
+            peer_hint,
         }
     }
 }
@@ -355,6 +358,7 @@ mod tests {
                 worker: worker.clone(),
                 kv_receipt: None,
                 history: None,
+                peer_hint: None,
             };
             let attempt = WorkerAttempt::start(selection, &RoundRobinPolicy::new(), program);
             assert_eq!(attempt.load.tracks_worker(), program);

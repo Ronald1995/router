@@ -975,6 +975,14 @@ type HistoryKvSelection = (
     KvDecisionTrace,
 );
 
+pub(crate) type HistoryKvSelectionWithHint = (
+    KvSelectionReceipt,
+    Option<KvRoutePrediction>,
+    Option<HistoryObservation>,
+    KvDecisionTrace,
+    Option<String>,
+);
+
 pub(crate) type ObservedKvSelection = (
     KvSelectionReceipt,
     Option<KvRoutePrediction>,
@@ -1009,7 +1017,7 @@ pub(crate) fn select_with_kv_observation(
             None,
             SelectionObservation::WithPrediction,
         )
-        .map(|(receipt, prediction, _, trace)| (receipt, prediction, trace))
+        .map(|(receipt, prediction, _, trace, _)| (receipt, prediction, trace))
 }
 
 pub(crate) fn select_with_kv_observation_and_history(
@@ -1020,6 +1028,28 @@ pub(crate) fn select_with_kv_observation_and_history(
     excluded_workers: &[String],
     history: Option<&CompletionHistoryRequest>,
 ) -> Option<HistoryKvSelection> {
+    kv_aware_policy(policy)?
+        .select_worker_inner(
+            workers,
+            input,
+            identity,
+            excluded_workers,
+            history,
+            SelectionObservation::WithPrediction,
+        )
+        .map(|(receipt, prediction, observation, trace, _)| {
+            (receipt, prediction, observation, trace)
+        })
+}
+
+pub(crate) fn select_with_kv_observation_and_hint(
+    policy: &dyn LoadBalancingPolicy,
+    workers: &[Arc<dyn Worker>],
+    input: QualifiedKvInput<'_>,
+    identity: SelectionIdentity<'_>,
+    excluded_workers: &[String],
+    history: Option<&CompletionHistoryRequest>,
+) -> Option<HistoryKvSelectionWithHint> {
     kv_aware_policy(policy)?.select_worker_inner(
         workers,
         input,
@@ -2571,7 +2601,7 @@ impl KvAwarePolicy {
                 SelectionObservation::None
             },
         )
-        .map(|(receipt, _, _, _)| receipt)
+        .map(|(receipt, _, _, _, _)| receipt)
     }
 
     fn select_worker_inner(
@@ -2582,7 +2612,7 @@ impl KvAwarePolicy {
         excluded_workers: &[String],
         history: Option<&CompletionHistoryRequest>,
         observation: SelectionObservation,
-    ) -> Option<HistoryKvSelection> {
+    ) -> Option<HistoryKvSelectionWithHint> {
         let predict = matches!(observation, SelectionObservation::WithPrediction);
         let decision_started = Instant::now();
         let SelectionIdentity {
@@ -2674,6 +2704,24 @@ impl KvAwarePolicy {
             };
             let candidates = self.candidate_views(workers, &plan);
             let (costs, components) = self.score_candidates(&plan, &candidates)?;
+            let credited_per_candidate: Vec<u64> = if plan.has_tokens {
+                candidates
+                    .iter()
+                    .enumerate()
+                    .map(|(i, candidate)| {
+                        let new_tokens = request_prefill_tokens(
+                            candidate,
+                            &CostParams {
+                                block_size: plan.bindings[i].block_size,
+                                ..self.params
+                            },
+                        );
+                        (plan.input_tokens[i] as u64).saturating_sub(new_tokens)
+                    })
+                    .collect()
+            } else {
+                vec![0; candidates.len()]
+            };
 
             // Recheck the table inside the critical section. Affinity selects
             // a worker; cache credit still comes from that worker's evidence.
@@ -2686,30 +2734,141 @@ impl KvAwarePolicy {
             let bound_position = affinity_position.filter(|&position| !excluded(position));
             let used_binding = bound_position.is_some();
             let mut history_pins = None;
-            let (position, mut record) = match bound_position {
-                Some(position) => (position, acquired),
+            let (position, mut record, peer_hint) = match bound_position {
+                Some(position) => (position, acquired, None),
                 None => {
                     if let Some(record) = acquired {
                         record.release_ref();
                     }
                     let eligible = Self::eligible_positions(workers, &plan, excluded_workers);
-                    let mut position = self.pick_position(
-                        plan.has_tokens,
-                        &costs,
-                        &components,
-                        eligible.as_deref(),
-                    )?;
-                    if let Some(hints) = &mut hints {
-                        (position, history_pins) = hints.refine(
-                            position,
-                            eligible.as_deref(),
+                    let eligible_positions: Vec<usize> = match &eligible {
+                        Some(list) => list.clone(),
+                        None => (0..candidates.len()).collect(),
+                    };
+                    let max_credited = eligible_positions
+                        .iter()
+                        .map(|&i| credited_per_candidate[i])
+                        .max()
+                        .unwrap_or(0);
+                    if plan.has_tokens && max_credited == 0 && self.prefix_home_tokens > 0 {
+                        let prefix_key = eligible_positions
+                            .iter()
+                            .find_map(|&i| {
+                                input
+                                    .tokens
+                                    .prompts_for(workers[plan.healthy[i]].as_ref())
+                                    .iter()
+                                    .find(|ids| !ids.is_empty())
+                            })
+                            .and_then(|ids| {
+                                super::prefix_home_token_key(
+                                    ids,
+                                    self.prefix_home_tokens,
+                                    lora_name,
+                                    cache_salt,
+                                )
+                            });
+                        let home_pos = prefix_key.as_deref().and_then(|key| {
+                            super::rendezvous_hrw_position(
+                                eligible_positions
+                                    .iter()
+                                    .map(|&pos| workers[plan.healthy[pos]].url()),
+                                key,
+                            )
+                            .map(|offset| eligible_positions[offset])
+                        });
+                        if let Some(home) = home_pos {
+                            let min_occ = eligible_positions
+                                .iter()
+                                .map(|&pos| components[pos].batchsize)
+                                .min()
+                                .unwrap_or(0);
+                            if components[home].batchsize
+                                <= min_occ.saturating_add(self.prefix_home_load_slack)
+                            {
+                                (home, None, None)
+                            } else {
+                                let mut position = self.pick_position(
+                                    plan.has_tokens,
+                                    &costs,
+                                    &components,
+                                    eligible.as_deref(),
+                                )?;
+                                if let Some(hints) = &mut hints {
+                                    (position, history_pins) = hints.refine(
+                                        position,
+                                        eligible.as_deref(),
+                                        &costs,
+                                        &components,
+                                        &candidates,
+                                        &plan,
+                                    );
+                                }
+                                let hint = (position != home)
+                                    .then(|| workers[plan.healthy[home]].url().to_owned());
+                                (position, None, hint)
+                            }
+                        } else {
+                            let mut position = self.pick_position(
+                                plan.has_tokens,
+                                &costs,
+                                &components,
+                                eligible.as_deref(),
+                            )?;
+                            if let Some(hints) = &mut hints {
+                                (position, history_pins) = hints.refine(
+                                    position,
+                                    eligible.as_deref(),
+                                    &costs,
+                                    &components,
+                                    &candidates,
+                                    &plan,
+                                );
+                            }
+                            (position, None, None)
+                        }
+                    } else {
+                        let mut position = self.pick_position(
+                            plan.has_tokens,
                             &costs,
                             &components,
-                            &candidates,
-                            &plan,
-                        );
+                            eligible.as_deref(),
+                        )?;
+                        if let Some(hints) = &mut hints {
+                            (position, history_pins) = hints.refine(
+                                position,
+                                eligible.as_deref(),
+                                &costs,
+                                &components,
+                                &candidates,
+                                &plan,
+                            );
+                        }
+                        let hint = if max_credited > 0
+                            && credited_per_candidate[position] < max_credited
+                        {
+                            eligible_positions
+                                .iter()
+                                .copied()
+                                .filter(|&i| {
+                                    i != position && credited_per_candidate[i] == max_credited
+                                })
+                                .min_by(|&a, &b| {
+                                    components[a]
+                                        .batchsize
+                                        .cmp(&components[b].batchsize)
+                                        .then_with(|| {
+                                            workers[plan.healthy[a]]
+                                                .url()
+                                                .cmp(workers[plan.healthy[b]].url())
+                                        })
+                                })
+                                .map(|owner| workers[plan.healthy[owner]].url().to_owned())
+                        } else {
+                            None
+                        };
+                        (position, None, hint)
                     }
-                    (position, None)
                 }
             };
             let binding = &plan.bindings[position];
@@ -2893,6 +3052,7 @@ impl KvAwarePolicy {
                 prediction,
                 observation,
                 trace,
+                peer_hint,
             ));
         }
         None
@@ -3960,7 +4120,7 @@ mod tests {
                     SelectionObservation::TraceOnly
                 },
             )
-            .map(|(receipt, prediction, _, trace)| (receipt, prediction, trace))
+            .map(|(receipt, prediction, _, trace, _)| (receipt, prediction, trace))
     }
 
     #[test]
