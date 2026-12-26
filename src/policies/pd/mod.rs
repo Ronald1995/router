@@ -446,4 +446,525 @@ mod tests {
             Some(prefill[home_idx].url())
         );
     }
+
+    #[test]
+    fn kv_aware_prefill_congestion_shedding_emits_highest_credited_peer_hint() {
+        use crate::kv_index::source::test_support::{full_binding, warm_full};
+        use crate::kv_index::{CacheKey, RoutableTarget};
+        use crate::policies::{KvAwarePolicy, PromptHashes};
+        use std::collections::HashMap;
+
+        struct TokenLoads {
+            loads: HashMap<PdEndpoint, StageLoad>,
+        }
+
+        impl PdReadLoad for TokenLoads {
+            fn active_endpoints(&self) -> impl Iterator<Item = (Stage, &PdEndpoint)> {
+                std::iter::empty()
+            }
+
+            fn sample(&self, _stage: Stage, endpoint: &PdEndpoint) -> StageLoad {
+                self.loads.get(endpoint).copied().unwrap_or(StageLoad {
+                    requests: 0,
+                    tokens: Some(0),
+                })
+            }
+        }
+
+        let prefill = [
+            worker("http://p0:8000"),
+            worker("http://p1:8000"),
+            worker("http://p2:8000"),
+        ];
+        let decode = [worker("http://d0:8001")];
+        let prompt: Vec<u32> = (1..=33).collect();
+        let policy = KvAwarePolicy::default();
+        for (idx, w) in prefill.iter().enumerate() {
+            let target = RoutableTarget {
+                instance_id: Arc::from(w.base_url()),
+                dp_rank: 0,
+            };
+            let binding = Arc::new(full_binding(target.clone(), 16));
+            binding.begin_empty(0);
+            if idx == 0 || idx == 1 {
+                warm_full(&binding, 0, &prompt[..32]);
+            }
+            policy.register_target_with_cache_identity(
+                w.url(),
+                target,
+                CacheKey {
+                    model: Arc::from("model"),
+                    block_size: 16,
+                },
+                binding,
+            );
+        }
+
+        let prompts: Arc<[Vec<u32>]> = Arc::from([prompt]);
+        let price_inputs: Vec<_> = prefill
+            .iter()
+            .map(|w| (w.as_ref(), prompts.as_ref(), true))
+            .collect();
+        let prices = kv_aware_ops(&policy)
+            .unwrap()
+            .prepare_prefill_prices(&price_inputs, &mut PromptHashes::new())
+            .unwrap();
+        let validated = prices.validate(&prefill);
+        let prefill_inputs: HashMap<String, PdPrefillInput> = prefill
+            .iter()
+            .map(|w| {
+                (
+                    w.base_url().to_owned(),
+                    PdPrefillInput {
+                        prompts: Some(prompts.clone()),
+                        image: None,
+                        allow_credit: true,
+                        fallback_reason: None,
+                    },
+                )
+            })
+            .collect();
+
+        // Both p0 and p1 hold the full 32-token prefix but are backlogged; p2 is idle.
+        // p1 has lower occupancy than p0 (2 < 4), so p1 must be chosen as peer hint.
+        let mut map = HashMap::new();
+        map.insert(
+            PdEndpoint::for_worker(prefill[0].as_ref()),
+            StageLoad {
+                requests: 4,
+                tokens: Some(500),
+            },
+        );
+        map.insert(
+            PdEndpoint::for_worker(prefill[1].as_ref()),
+            StageLoad {
+                requests: 2,
+                tokens: Some(500),
+            },
+        );
+        map.insert(
+            PdEndpoint::for_worker(prefill[2].as_ref()),
+            StageLoad {
+                requests: 0,
+                tokens: Some(0),
+            },
+        );
+        let loads = TokenLoads { loads: map };
+        let context = PdRequestContext {
+            worker_pairs: None,
+            prefill_inputs: Some(&prefill_inputs),
+            model_id: None,
+            legacy_policy_input: None,
+            prefill_cache: None,
+            decode_cache: None,
+            headers: None,
+            affinity_key: None,
+            lora_name: None,
+            cache_salt: None,
+            prefill_pricing: Some(StagePricing::Validated(&validated)),
+            decode_pricing: None,
+            route: "/v1/completions",
+            probe: false,
+        };
+        let shed = select_pair(&loads, &prefill, &decode, &policy, &policy, &context, true)
+            .unwrap();
+        assert_eq!(shed.prefill.worker_index, 2);
+        assert_eq!(shed.prefill.credited_prefix_tokens, Some(0));
+        assert_eq!(shed.prefill_peer_hint.as_deref(), Some("http://p1:8000"));
+
+        // When p1 is idle, cost selects p1 directly (highest credited) with no hint.
+        let mut idle_p1 = HashMap::new();
+        idle_p1.insert(
+            PdEndpoint::for_worker(prefill[0].as_ref()),
+            StageLoad {
+                requests: 4,
+                tokens: Some(500),
+            },
+        );
+        idle_p1.insert(
+            PdEndpoint::for_worker(prefill[1].as_ref()),
+            StageLoad {
+                requests: 0,
+                tokens: Some(0),
+            },
+        );
+        idle_p1.insert(
+            PdEndpoint::for_worker(prefill[2].as_ref()),
+            StageLoad {
+                requests: 0,
+                tokens: Some(0),
+            },
+        );
+        let direct = select_pair(
+            &TokenLoads { loads: idle_p1 },
+            &prefill,
+            &decode,
+            &policy,
+            &policy,
+            &context,
+            true,
+        )
+        .unwrap();
+        assert_eq!(direct.prefill.worker_index, 1);
+        assert_eq!(direct.prefill.credited_prefix_tokens, Some(32));
+        assert!(direct.prefill_peer_hint.is_none());
+    }
+
+    #[test]
+    fn kv_aware_prefill_cold_miss_prefix_home_and_overload_shedding() {
+        use crate::kv_index::source::test_support::full_binding;
+        use crate::kv_index::{CacheKey, RoutableTarget};
+        use crate::policies::{KvAwarePolicy, PromptHashes};
+        use std::collections::HashMap;
+
+        struct TokenLoads {
+            loads: HashMap<PdEndpoint, StageLoad>,
+        }
+
+        impl PdReadLoad for TokenLoads {
+            fn active_endpoints(&self) -> impl Iterator<Item = (Stage, &PdEndpoint)> {
+                std::iter::empty()
+            }
+
+            fn sample(&self, _stage: Stage, endpoint: &PdEndpoint) -> StageLoad {
+                self.loads.get(endpoint).copied().unwrap_or(StageLoad {
+                    requests: 0,
+                    tokens: Some(0),
+                })
+            }
+        }
+
+        let prefill = [
+            worker("http://p0:8000"),
+            worker("http://p1:8000"),
+            worker("http://p2:8000"),
+        ];
+        let decode = [worker("http://d0:8001")];
+        let policy = KvAwarePolicy::default().with_prefix_home(4, 1);
+        for w in &prefill {
+            let target = RoutableTarget {
+                instance_id: Arc::from(w.base_url()),
+                dp_rank: 0,
+            };
+            let binding = Arc::new(full_binding(target.clone(), 16));
+            binding.begin_empty(0);
+            policy.register_target_with_cache_identity(
+                w.url(),
+                target,
+                CacheKey {
+                    model: Arc::from("model"),
+                    block_size: 16,
+                },
+                binding,
+            );
+        }
+
+        let make_inputs = |prompt: Vec<u32>| {
+            let prompts: Arc<[Vec<u32>]> = Arc::from([prompt]);
+            let price_inputs: Vec<_> = prefill
+                .iter()
+                .map(|w| (w.as_ref(), prompts.as_ref(), true))
+                .collect();
+            let prices = kv_aware_ops(&policy)
+                .unwrap()
+                .prepare_prefill_prices(&price_inputs, &mut PromptHashes::new())
+                .unwrap();
+            let prefill_inputs: HashMap<String, PdPrefillInput> = prefill
+                .iter()
+                .map(|w| {
+                    (
+                        w.base_url().to_owned(),
+                        PdPrefillInput {
+                            prompts: Some(prompts.clone()),
+                            image: None,
+                            allow_credit: true,
+                            fallback_reason: None,
+                        },
+                    )
+                })
+                .collect();
+            (prefill_inputs, prices)
+        };
+
+        let (inputs_a, prices_a) = make_inputs(vec![10, 20, 30, 40, 1, 2, 3, 4]);
+        let validated_a = prices_a.validate(&prefill);
+        let base_context = PdRequestContext {
+            worker_pairs: None,
+            prefill_inputs: Some(&inputs_a),
+            model_id: None,
+            legacy_policy_input: None,
+            prefill_cache: None,
+            decode_cache: None,
+            headers: None,
+            affinity_key: None,
+            lora_name: None,
+            cache_salt: None,
+            prefill_pricing: Some(StagePricing::Validated(&validated_a)),
+            decode_pricing: None,
+            route: "/v1/completions",
+            probe: false,
+        };
+        let empty = TokenLoads {
+            loads: HashMap::new(),
+        };
+        let initial = select_pair(
+            &empty,
+            &prefill,
+            &decode,
+            &policy,
+            &policy,
+            &base_context,
+            true,
+        )
+        .unwrap();
+        let home_idx = initial.prefill.worker_index;
+        assert!(initial.prefill_peer_hint.is_none());
+
+        // Within slack (1 <= 0 + 1), a different cold-miss suffix with the same
+        // 4 leading tokens pins to home_idx even if home has token backlog.
+        let (inputs_b, prices_b) = make_inputs(vec![10, 20, 30, 40, 99, 98, 97, 96]);
+        let validated_b = prices_b.validate(&prefill);
+        let context_b = PdRequestContext {
+            worker_pairs: None,
+            prefill_inputs: Some(&inputs_b),
+            model_id: None,
+            legacy_policy_input: None,
+            prefill_cache: None,
+            decode_cache: None,
+            headers: None,
+            affinity_key: None,
+            lora_name: None,
+            cache_salt: None,
+            prefill_pricing: Some(StagePricing::Validated(&validated_b)),
+            decode_pricing: None,
+            route: "/v1/completions",
+            probe: false,
+        };
+        let mut within_slack = HashMap::new();
+        within_slack.insert(
+            PdEndpoint::for_worker(prefill[home_idx].as_ref()),
+            StageLoad {
+                requests: 1,
+                tokens: Some(100),
+            },
+        );
+        let pinned = select_pair(
+            &TokenLoads {
+                loads: within_slack,
+            },
+            &prefill,
+            &decode,
+            &policy,
+            &policy,
+            &context_b,
+            true,
+        )
+        .unwrap();
+        assert_eq!(pinned.prefill.worker_index, home_idx);
+        assert!(pinned.prefill_peer_hint.is_none());
+
+        // Above slack (3 > 0 + 1), routes normally by cost and returns home as hint.
+        let other_busy = (home_idx + 1) % prefill.len();
+        let other_idle = (home_idx + 2) % prefill.len();
+        let mut overloaded = HashMap::new();
+        overloaded.insert(
+            PdEndpoint::for_worker(prefill[home_idx].as_ref()),
+            StageLoad {
+                requests: 3,
+                tokens: Some(200),
+            },
+        );
+        overloaded.insert(
+            PdEndpoint::for_worker(prefill[other_busy].as_ref()),
+            StageLoad {
+                requests: 1,
+                tokens: Some(50),
+            },
+        );
+        overloaded.insert(
+            PdEndpoint::for_worker(prefill[other_idle].as_ref()),
+            StageLoad {
+                requests: 0,
+                tokens: Some(0),
+            },
+        );
+        let shed = select_pair(
+            &TokenLoads { loads: overloaded },
+            &prefill,
+            &decode,
+            &policy,
+            &policy,
+            &context_b,
+            true,
+        )
+        .unwrap();
+        assert_eq!(shed.prefill.worker_index, other_idle);
+        assert_eq!(
+            shed.prefill_peer_hint.as_deref(),
+            Some(prefill[home_idx].url())
+        );
+
+        // Self-hint suppression: home exceeds request slack, but has lowest token
+        // cost so pick_prefill still selects home -> hint must be None.
+        let mut self_pick = HashMap::new();
+        self_pick.insert(
+            PdEndpoint::for_worker(prefill[home_idx].as_ref()),
+            StageLoad {
+                requests: 3,
+                tokens: Some(0),
+            },
+        );
+        self_pick.insert(
+            PdEndpoint::for_worker(prefill[other_busy].as_ref()),
+            StageLoad {
+                requests: 0,
+                tokens: Some(500),
+            },
+        );
+        self_pick.insert(
+            PdEndpoint::for_worker(prefill[other_idle].as_ref()),
+            StageLoad {
+                requests: 0,
+                tokens: Some(500),
+            },
+        );
+        let picked_self = select_pair(
+            &TokenLoads { loads: self_pick },
+            &prefill,
+            &decode,
+            &policy,
+            &policy,
+            &context_b,
+            true,
+        )
+        .unwrap();
+        assert_eq!(picked_self.prefill.worker_index, home_idx);
+        assert!(picked_self.prefill_peer_hint.is_none());
+    }
+
+    #[test]
+    fn kv_aware_prefill_prefix_home_disabled_preserves_cost_routing_without_hint() {
+        use crate::kv_index::source::test_support::full_binding;
+        use crate::kv_index::{CacheKey, RoutableTarget};
+        use crate::policies::{KvAwarePolicy, PromptHashes};
+        use std::collections::HashMap;
+
+        struct TokenLoads {
+            loads: HashMap<PdEndpoint, StageLoad>,
+        }
+
+        impl PdReadLoad for TokenLoads {
+            fn active_endpoints(&self) -> impl Iterator<Item = (Stage, &PdEndpoint)> {
+                std::iter::empty()
+            }
+
+            fn sample(&self, _stage: Stage, endpoint: &PdEndpoint) -> StageLoad {
+                self.loads.get(endpoint).copied().unwrap_or(StageLoad {
+                    requests: 0,
+                    tokens: Some(0),
+                })
+            }
+        }
+
+        let prefill = [
+            worker("http://p0:8000"),
+            worker("http://p1:8000"),
+            worker("http://p2:8000"),
+        ];
+        let decode = [worker("http://d0:8001")];
+        let policy = KvAwarePolicy::default();
+        assert_eq!(policy.prefix_home_tokens(), 0);
+        for w in &prefill {
+            let target = RoutableTarget {
+                instance_id: Arc::from(w.base_url()),
+                dp_rank: 0,
+            };
+            let binding = Arc::new(full_binding(target.clone(), 16));
+            binding.begin_empty(0);
+            policy.register_target_with_cache_identity(
+                w.url(),
+                target,
+                CacheKey {
+                    model: Arc::from("model"),
+                    block_size: 16,
+                },
+                binding,
+            );
+        }
+
+        let prompts: Arc<[Vec<u32>]> = Arc::from([vec![10, 20, 30, 40, 50, 60]]);
+        let price_inputs: Vec<_> = prefill
+            .iter()
+            .map(|w| (w.as_ref(), prompts.as_ref(), true))
+            .collect();
+        let prices = kv_aware_ops(&policy)
+            .unwrap()
+            .prepare_prefill_prices(&price_inputs, &mut PromptHashes::new())
+            .unwrap();
+        let validated = prices.validate(&prefill);
+        let prefill_inputs: HashMap<String, PdPrefillInput> = prefill
+            .iter()
+            .map(|w| {
+                (
+                    w.base_url().to_owned(),
+                    PdPrefillInput {
+                        prompts: Some(prompts.clone()),
+                        image: None,
+                        allow_credit: true,
+                        fallback_reason: None,
+                    },
+                )
+            })
+            .collect();
+        let mut map = HashMap::new();
+        map.insert(
+            PdEndpoint::for_worker(prefill[0].as_ref()),
+            StageLoad {
+                requests: 0,
+                tokens: Some(100),
+            },
+        );
+        map.insert(
+            PdEndpoint::for_worker(prefill[1].as_ref()),
+            StageLoad {
+                requests: 0,
+                tokens: Some(100),
+            },
+        );
+        map.insert(
+            PdEndpoint::for_worker(prefill[2].as_ref()),
+            StageLoad {
+                requests: 0,
+                tokens: Some(0),
+            },
+        );
+        let context = PdRequestContext {
+            worker_pairs: None,
+            prefill_inputs: Some(&prefill_inputs),
+            model_id: None,
+            legacy_policy_input: None,
+            prefill_cache: None,
+            decode_cache: None,
+            headers: None,
+            affinity_key: None,
+            lora_name: None,
+            cache_salt: None,
+            prefill_pricing: Some(StagePricing::Validated(&validated)),
+            decode_pricing: None,
+            route: "/v1/completions",
+            probe: false,
+        };
+        let picked = select_pair(
+            &TokenLoads { loads: map },
+            &prefill,
+            &decode,
+            &policy,
+            &policy,
+            &context,
+            true,
+        )
+        .unwrap();
+        assert_eq!(picked.prefill.worker_index, 2);
+        assert!(picked.prefill_peer_hint.is_none());
+    }
 }

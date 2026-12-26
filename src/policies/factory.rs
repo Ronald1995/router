@@ -32,7 +32,7 @@ impl PolicyFactory {
     }
 
     /// Create a policy from configuration, wiring router-level Prefix-Home
-    /// settings into `CacheAwarePolicy` instances.
+    /// settings into `CacheAwarePolicy` and `KvAwarePolicy` instances.
     pub fn create_from_config_with_prefix_home(
         config: &PolicyConfig,
         kv_affinity_table: Option<&Arc<KvAffinityTable>>,
@@ -78,7 +78,8 @@ impl PolicyFactory {
                         disk: *kv_penalty_disk,
                     },
                     ..CostParams::default()
-                });
+                })
+                .with_prefix_home(prefix_home_tokens, prefix_home_load_slack);
                 if let Some(table) = kv_affinity_table {
                     policy = policy.with_shared_affinity(Arc::clone(table));
                 }
@@ -245,5 +246,20 @@ mod tests {
             .expect("factory builds a CacheAwarePolicy");
         assert_eq!(cache.prefix_home_tokens(), 64);
         assert_eq!(cache.prefix_home_load_slack(), 2);
+
+        let kv_config = PolicyConfig::KvAware {
+            router_temperature: 0.0,
+            kv_penalty_host: 0.8,
+            kv_penalty_external: 0.6,
+            kv_penalty_disk: 0.3,
+            static_kv_event_sources: Default::default(),
+        };
+        let kv_policy = PolicyFactory::create_from_config_with_prefix_home(&kv_config, None, 64, 2);
+        let kv = kv_policy
+            .as_any()
+            .downcast_ref::<KvAwarePolicy>()
+            .expect("factory builds a KvAwarePolicy");
+        assert_eq!(kv.prefix_home_tokens(), 64);
+        assert_eq!(kv.prefix_home_load_slack(), 2);
     }
 }

@@ -306,6 +306,72 @@ pub(crate) fn normalize_model_key(model_id: &str) -> &str {
     }
 }
 
+/// Build the identity scope prefix shared by `cache_aware` and `kv_aware`
+/// Prefix-Home keys so LoRA and cache-salt scopes hash independently.
+pub(crate) fn prefix_home_scope_prefix(
+    lora_name: Option<&str>,
+    cache_salt: Option<&str>,
+) -> Option<String> {
+    if lora_name.is_some() || cache_salt.is_some() {
+        use sha2::{Digest, Sha256};
+        let identity = serde_json::to_vec(&(lora_name, cache_salt)).ok()?;
+        Some(format!("\0ca:s:{:x}:", Sha256::digest(identity)))
+    } else {
+        Some(String::new())
+    }
+}
+
+/// Encode the leading `max_tokens` prompt tokens (plus any identity scope
+/// prefix) into the canonical Prefix-Home key shared by `cache_aware` and
+/// `kv_aware`.
+pub(crate) fn prefix_home_token_key(
+    tokens: &[u32],
+    max_tokens: usize,
+    lora_name: Option<&str>,
+    cache_salt: Option<&str>,
+) -> Option<Vec<u8>> {
+    if max_tokens == 0 || tokens.is_empty() {
+        return None;
+    }
+    let scope_prefix = prefix_home_scope_prefix(lora_name, cache_salt)?;
+    let leading = &tokens[..tokens.len().min(max_tokens)];
+    Some(
+        crate::protocols::spec::cache_routing::token_ids_with_prefix(leading, &scope_prefix)
+            .into_bytes(),
+    )
+}
+
+/// Highest Random Weight (Rendezvous) hashing over candidate labels.
+/// Returns the 0-based position of the winner; order-independent and remaps
+/// only ~1/N keys on membership change.
+pub(crate) fn rendezvous_hrw_position<'a>(
+    items: impl IntoIterator<Item = &'a str>,
+    prefix_key: &[u8],
+) -> Option<usize> {
+    use sha2::{Digest, Sha256};
+
+    let mut best_pos: Option<usize> = None;
+    let mut best_item: &str = "";
+    let mut best_score = [0u8; 32];
+    for (pos, item) in items.into_iter().enumerate() {
+        let mut hasher = Sha256::new();
+        hasher.update(prefix_key);
+        hasher.update([0u8]);
+        hasher.update(item.as_bytes());
+        let score: [u8; 32] = hasher.finalize().into();
+        let is_better = match best_pos {
+            None => true,
+            Some(_) => score > best_score || (score == best_score && item < best_item),
+        };
+        if is_better {
+            best_score = score;
+            best_item = item;
+            best_pos = Some(pos);
+        }
+    }
+    best_pos
+}
+
 /// Picks uniformly among tied candidates.
 ///
 /// Equal scores carry no ranking evidence. Keeping the first candidate would

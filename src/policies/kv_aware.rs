@@ -513,6 +513,14 @@ pub trait KvAwareOps: Send + Sync {
     }
     /// Whether the optional session binding is switched on for this policy.
     fn session_affinity_enabled(&self) -> bool;
+    /// Leading prompt token count for cold-miss Rendezvous Prefix-Home (`0` disables).
+    fn prefix_home_tokens(&self) -> usize {
+        0
+    }
+    /// Extra occupancy above pool minimum before Prefix-Home sheds cold-miss traffic.
+    fn prefix_home_load_slack(&self) -> usize {
+        crate::config::DEFAULT_PREFIX_HOME_LOAD_SLACK
+    }
     fn register_worker(
         &self,
         worker: &dyn Worker,
@@ -1755,6 +1763,10 @@ pub struct KvAwarePolicy {
     /// Advances under selection_lock on every insertion, replacement and removal.
     next_generation: AtomicU64,
     completion_history: history::Store,
+    /// Number of leading prompt tokens for cold-miss Rendezvous Prefix-Home (`0` disables).
+    prefix_home_tokens: usize,
+    /// Extra occupancy above pool minimum before Prefix-Home sheds cold-miss traffic.
+    prefix_home_load_slack: usize,
 }
 
 impl std::fmt::Debug for KvAwarePolicy {
@@ -1994,6 +2006,27 @@ impl KvAwarePolicy {
         self
     }
 
+    /// Configure Rendezvous-hash Prefix-Home placement for cold misses.
+    /// Setting `prefix_home_tokens` to `0` disables Prefix-Home and preserves
+    /// pure cost-based cold-miss placement.
+    pub fn with_prefix_home(
+        mut self,
+        prefix_home_tokens: usize,
+        prefix_home_load_slack: usize,
+    ) -> Self {
+        self.prefix_home_tokens = prefix_home_tokens;
+        self.prefix_home_load_slack = prefix_home_load_slack;
+        self
+    }
+
+    pub fn prefix_home_tokens(&self) -> usize {
+        self.prefix_home_tokens
+    }
+
+    pub fn prefix_home_load_slack(&self) -> usize {
+        self.prefix_home_load_slack
+    }
+
     pub fn with_components(
         matches: Arc<dyn TieredMatchProvider>,
         load: Arc<dyn LoadProvider>,
@@ -2015,6 +2048,8 @@ impl KvAwarePolicy {
             selection_lock: Mutex::new(()),
             next_generation: AtomicU64::new(1),
             completion_history: history::Store::default(),
+            prefix_home_tokens: 0,
+            prefix_home_load_slack: crate::config::DEFAULT_PREFIX_HOME_LOAD_SLACK,
         }
     }
 
@@ -3617,6 +3652,14 @@ impl KvAwareOps for KvAwarePolicy {
 
     fn session_affinity_enabled(&self) -> bool {
         self.affinity.ttl.is_some()
+    }
+
+    fn prefix_home_tokens(&self) -> usize {
+        self.prefix_home_tokens
+    }
+
+    fn prefix_home_load_slack(&self) -> usize {
+        self.prefix_home_load_slack
     }
 
     fn select_decode(

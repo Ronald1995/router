@@ -445,30 +445,10 @@ impl CacheAwarePolicy {
         healthy: &[usize],
         prefix_key: &[u8],
     ) -> Option<usize> {
-        use sha2::{Digest, Sha256};
-
-        let mut best_pos: Option<usize> = None;
-        let mut best_score = [0u8; 32];
-        for (pos, &worker_idx) in healthy.iter().enumerate() {
-            let mut hasher = Sha256::new();
-            hasher.update(prefix_key);
-            hasher.update([0u8]);
-            hasher.update(workers[worker_idx].url().as_bytes());
-            let score: [u8; 32] = hasher.finalize().into();
-            let is_better = match best_pos {
-                None => true,
-                Some(current) => {
-                    score > best_score
-                        || (score == best_score
-                            && workers[worker_idx].url() < workers[healthy[current]].url())
-                }
-            };
-            if is_better {
-                best_score = score;
-                best_pos = Some(pos);
-            }
-        }
-        best_pos
+        super::rendezvous_hrw_position(
+            healthy.iter().map(|&worker_idx| workers[worker_idx].url()),
+            prefix_key,
+        )
     }
 
     fn prefix_home_owner(

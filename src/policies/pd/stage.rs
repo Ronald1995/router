@@ -85,20 +85,82 @@ pub(super) fn select_stage_with_hint(
                 })
                 .collect();
             let occupancy: Vec<_> = projected.iter().map(|worker| worker.load()).collect();
+            let credited_per_candidate: Vec<u64> = inputs
+                .iter()
+                .zip(&work)
+                .map(|((_, tokens, _), estimate)| {
+                    tokens
+                        .iter()
+                        .map(|ids| ids.len() as u64)
+                        .sum::<u64>()
+                        .saturating_sub(estimate.new_prefill_tokens)
+                })
+                .collect();
+            let max_credited = credited_per_candidate.iter().copied().max().unwrap_or(0);
             debug!(version = 1, stage = "prefill", endpoints = ?indices.iter()
                 .map(|&index| &endpoints[index]).collect::<Vec<_>>(), ?costs, ?occupancy,
                 remaining_work = ?work, "P/D token-cost candidates");
             // P follows actual token work across the full eligible pool;
             // decode session affinity must never filter or pin prefill.
-            if let Some(picked) = kv.pick_prefill(&costs, &occupancy) {
-                let (input, tokens, _) = &inputs[picked];
+            let costs_valid =
+                costs.len() == occupancy.len() && costs.iter().all(|cost| cost.is_finite());
+            let selection = if !costs_valid {
+                None
+            } else if max_credited == 0 && kv.prefix_home_tokens() > 0 {
+                let prefix_key = inputs
+                    .iter()
+                    .find_map(|(_, prompts, _)| prompts.iter().find(|ids| !ids.is_empty()))
+                    .and_then(|ids| {
+                        crate::policies::prefix_home_token_key(
+                            ids,
+                            kv.prefix_home_tokens(),
+                            context.lora_name,
+                            context.cache_salt,
+                        )
+                    });
+                if let Some(home) = prefix_key.as_deref().and_then(|key| {
+                    crate::policies::rendezvous_hrw_position(
+                        projected.iter().map(|worker| worker.url()),
+                        key,
+                    )
+                }) {
+                    let min_occupancy = occupancy.iter().copied().min().unwrap_or(0);
+                    if occupancy[home] <= min_occupancy.saturating_add(kv.prefix_home_load_slack())
+                    {
+                        Some((home, None))
+                    } else {
+                        kv.pick_prefill(&costs, &occupancy).map(|picked| {
+                            let hint = (picked != home).then(|| projected[home].url().to_owned());
+                            (picked, hint)
+                        })
+                    }
+                } else {
+                    kv.pick_prefill(&costs, &occupancy)
+                        .map(|picked| (picked, None))
+                }
+            } else {
+                kv.pick_prefill(&costs, &occupancy).map(|picked| {
+                    let hint = if max_credited > 0 && credited_per_candidate[picked] < max_credited
+                    {
+                        (0..projected.len())
+                            .filter(|&i| i != picked && credited_per_candidate[i] == max_credited)
+                            .min_by(|&a, &b| {
+                                occupancy[a]
+                                    .cmp(&occupancy[b])
+                                    .then_with(|| projected[a].url().cmp(projected[b].url()))
+                            })
+                            .map(|owner| projected[owner].url().to_owned())
+                    } else {
+                        None
+                    };
+                    (picked, hint)
+                })
+            };
+            if let Some((picked, prefill_peer_hint)) = selection {
+                let (input, _, _) = &inputs[picked];
                 let estimate = work[picked];
                 let new_tokens = estimate.new_prefill_tokens;
-                let credited_tokens = tokens
-                    .iter()
-                    .map(|ids| ids.len() as u64)
-                    .sum::<u64>()
-                    .saturating_sub(new_tokens);
+                let credited_tokens = credited_per_candidate[picked];
                 let outcome = if !estimate.placement_verified {
                     "unverified_identity"
                 } else {
@@ -141,7 +203,7 @@ pub(super) fn select_stage_with_hint(
                             started,
                         )
                     }),
-                    None,
+                    prefill_peer_hint,
                 ));
             }
             // pick_prefill refused the candidates (non-finite or misaligned

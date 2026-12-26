@@ -40,7 +40,7 @@ pub struct PolicyRegistry {
     /// Hard session pin for stateless policies. Off until the CLI turns it on.
     session_affinity: Arc<crate::session_affinity::SessionAffinity>,
 
-    /// Router-level Prefix-Home settings applied to `cache_aware` policies.
+    /// Router-level Prefix-Home settings applied to `cache_aware` and `kv_aware` policies.
     prefix_home_tokens: usize,
     prefix_home_load_slack: usize,
 }
@@ -260,7 +260,9 @@ impl PolicyRegistry {
                     .with_prefix_home(self.prefix_home_tokens, self.prefix_home_load_slack),
             ),
             "kv_aware" => Arc::new(
-                KvAwarePolicy::default().with_shared_affinity(Arc::clone(&self.kv_affinity_table)),
+                KvAwarePolicy::default()
+                    .with_shared_affinity(Arc::clone(&self.kv_affinity_table))
+                    .with_prefix_home(self.prefix_home_tokens, self.prefix_home_load_slack),
             ),
             "power_of_two" => Arc::new(PowerOfTwoPolicy::new()),
             "consistent_hash" => Arc::new(ConsistentHashPolicy::new()),
@@ -320,7 +322,8 @@ impl PolicyRegistry {
                     },
                     ..CostParams::default()
                 })
-                .with_shared_affinity(Arc::clone(kv_affinity_table)),
+                .with_shared_affinity(Arc::clone(kv_affinity_table))
+                .with_prefix_home(prefix_home_tokens, prefix_home_load_slack),
             ),
             PolicyConfig::PowerOfTwo { .. } => Arc::new(PowerOfTwoPolicy::new()),
             PolicyConfig::ConsistentHash { .. } => Arc::new(ConsistentHashPolicy::new()),
@@ -518,5 +521,13 @@ mod tests {
             .expect("hinted policy is CacheAwarePolicy");
         assert_eq!(hinted_cache.prefix_home_tokens(), 64);
         assert_eq!(hinted_cache.prefix_home_load_slack(), 2);
+
+        let hinted_kv = registry.on_worker_added("step5-kv", Some("kv_aware"));
+        let kv = hinted_kv
+            .as_any()
+            .downcast_ref::<KvAwarePolicy>()
+            .expect("hinted policy is KvAwarePolicy");
+        assert_eq!(kv.prefix_home_tokens(), 64);
+        assert_eq!(kv.prefix_home_load_slack(), 2);
     }
 }
