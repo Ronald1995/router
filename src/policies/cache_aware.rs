@@ -2417,7 +2417,12 @@ mod tests {
         let policy = policy.with_prefix_home(4, 1);
 
         let prompt_a = [1u32, 2, 3, 4, 5, 6];
-        let prompt_b = [1u32, 2, 3, 4, 9, 10];
+        // Shares the 4-token Prefix-Home key `[1,2,3,4]` with `prompt_a`, but
+        // has length 16 (4/16 = 0.25 < cache_threshold 0.3) so it takes the
+        // cold-miss Prefix-Home path instead of the warm prefix-hit path.
+        let prompt_b = [
+            1u32, 2, 3, 4, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+        ];
         metrics::with_local_recorder(&recorder, || {
             // 1. Cold miss pins to Prefix-Home -> prefix_home_decisions_total{outcome="pinned"}
             let prep = policy
