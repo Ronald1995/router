@@ -5,7 +5,7 @@ use super::{
     runtime::{
         dispatch_span, hold_forwarded_stream, hold_request_load_with_output_frame, WorkerAttempt,
     },
-    sse_forward_channel, HandOff, Router, TypedDispatch, DP_RANK_HEADER,
+    sse_forward_channel, HandOff, Router, TypedDispatch, DP_RANK_HEADER, PEER_L1_HINT_HEADER,
 };
 use crate::backend::stream_output::output_frame_tracking;
 use crate::core::worker_canary::UserTraffic;
@@ -58,6 +58,7 @@ impl Router {
             history,
             request_body,
             traffic,
+            peer_hint,
         } = dispatch;
         if crate::backend::is_grpc_url(worker_url) {
             // gRPC workers currently support only the chat and completions
@@ -187,6 +188,11 @@ impl Router {
         } else {
             None
         };
+        let effective_peer_hint = self
+            .enable_peer_l1_hint
+            .then_some(peer_hint)
+            .flatten()
+            .filter(|hint| !hint.is_empty() && *hint != worker_url);
         if let Some(headers) = headers {
             let forwarded = header_utils::sanitize_request_headers(headers);
             for (name, value) in &forwarded {
@@ -201,6 +207,8 @@ impl Router {
                     // rank: reqwest appends and vLLM reads the first value,
                     // so a client copy would override our choice.
                     && !(extracted_dp_rank.is_some() && name.as_str() == DP_RANK_HEADER)
+                    && !(effective_peer_hint.is_some()
+                        && name.as_str().eq_ignore_ascii_case(PEER_L1_HINT_HEADER))
                 {
                     request_builder = request_builder.header(name, value);
                 }
@@ -213,6 +221,10 @@ impl Router {
         // Add X-data-parallel-rank header for DP-aware routing
         if let Some(dp_rank) = extracted_dp_rank {
             request_builder = request_builder.header("X-data-parallel-rank", dp_rank.to_string());
+        }
+
+        if let Some(hint) = effective_peer_hint {
+            request_builder = request_builder.header(PEER_L1_HINT_HEADER, hint);
         }
 
         if strip_usage {
@@ -553,6 +565,7 @@ impl Router {
             load,
             decision_trace,
             history: _,
+            peer_hint,
         } = attempt;
         let url = worker.endpoint_url(path);
         let kv_attempt = load.kv_attempt();
@@ -604,6 +617,11 @@ impl Router {
 
         // Add X-data-parallel-rank header for DP-aware routing
         request_builder = dp_utils::add_dp_rank_header(request_builder, worker.dp_rank());
+        let effective_peer_hint = self
+            .enable_peer_l1_hint
+            .then_some(peer_hint.as_deref())
+            .flatten()
+            .filter(|hint| !hint.is_empty() && *hint != worker.url());
 
         // Add JSON body if not null/empty
         if !body.is_null() {
@@ -628,6 +646,8 @@ impl Router {
                     if name == http::header::CONTENT_LENGTH
                         || name == http::header::CONTENT_TYPE
                         || (worker.dp_rank().is_some() && name == DP_RANK_HEADER)
+                        || (effective_peer_hint.is_some()
+                            && name.as_str().eq_ignore_ascii_case(PEER_L1_HINT_HEADER))
                         || header_utils::TRACE_HEADER_NAMES.contains(&name.as_str())
                     {
                         continue;
@@ -638,6 +658,9 @@ impl Router {
         }
         if let Some(ref key) = self.api_key {
             request_builder = request_builder.header("Authorization", format!("Bearer {}", key));
+        }
+        if let Some(hint) = effective_peer_hint {
+            request_builder = request_builder.header(PEER_L1_HINT_HEADER, hint);
         }
 
         // Send request

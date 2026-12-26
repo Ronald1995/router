@@ -128,6 +128,29 @@ pub struct RouterConfig {
     /// This heuristic is separate from worker-reported KV events and session affinity.
     #[serde(default)]
     pub kv_aware_completion_history: bool,
+    /// Number of leading prompt tokens used for Rendezvous-hash Prefix-Home
+    /// cold-miss placement in `cache_aware`. `0` disables Prefix-Home and keeps
+    /// least-loaded cold-miss placement.
+    #[serde(default)]
+    pub prefix_home_tokens: usize,
+    /// Maximum extra in-flight requests above pool minimum load before a
+    /// Prefix-Home owner sheds cold-miss traffic to the least-loaded worker.
+    #[serde(default = "default_prefix_home_load_slack")]
+    pub prefix_home_load_slack: usize,
+    /// Emit `X-Peer-L1-Hint` on PD prefill and Regular HTTP requests when load
+    /// shedding routes a request away from its warm cache or Prefix-Home owner.
+    #[serde(default)]
+    pub enable_peer_l1_hint: bool,
+    /// Soft cell-affinity topology mapping cell IDs to worker URLs
+    /// (`--cell-group CELL_ID=URL[,URL...]`). Empty disables cell-aware
+    /// two-level Rendezvous placement.
+    #[serde(default)]
+    pub cell_groups: HashMap<String, Vec<String>>,
+    /// Allow emitting `X-Peer-L1-Hint` across cell boundaries when an entire
+    /// home cell is overloaded or unhealthy and traffic spills over to a remote
+    /// cell. Default `false` restricts hints to intra-cell peers.
+    #[serde(default)]
+    pub cross_cell_peer_l1_hint: bool,
     /// Hard pin in front of a stateless `--policy`. Off leaves current launch lines unchanged.
     #[serde(default)]
     pub session_affinity: SessionAffinityMode,
@@ -167,6 +190,12 @@ fn default_profile_timeout_secs() -> u64 {
 }
 
 pub const DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS: u64 = 1000;
+
+pub const DEFAULT_PREFIX_HOME_LOAD_SLACK: usize = 4;
+
+fn default_prefix_home_load_slack() -> usize {
+    DEFAULT_PREFIX_HOME_LOAD_SLACK
+}
 
 fn default_prefix_preparation_timeout_ms() -> u64 {
     DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS
@@ -1505,6 +1534,11 @@ impl Default for RouterConfig {
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
             kv_aware_completion_history: false,
+            prefix_home_tokens: 0,
+            prefix_home_load_slack: DEFAULT_PREFIX_HOME_LOAD_SLACK,
+            enable_peer_l1_hint: false,
+            cell_groups: HashMap::new(),
+            cross_cell_peer_l1_hint: false,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
@@ -1722,6 +1756,102 @@ mod tests {
             serde_json::to_value(enabled).unwrap()["kv_aware_completion_history"],
             true
         );
+    }
+
+    #[test]
+    fn test_prefix_home_and_peer_l1_hint_serde_defaults() {
+        let defaults = RouterConfig::default();
+        assert_eq!(defaults.prefix_home_tokens, 0);
+        assert_eq!(
+            defaults.prefix_home_load_slack,
+            DEFAULT_PREFIX_HOME_LOAD_SLACK
+        );
+        assert!(!defaults.enable_peer_l1_hint);
+
+        let mut value = serde_json::to_value(&defaults).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("prefix_home_tokens");
+        obj.remove("prefix_home_load_slack");
+        obj.remove("enable_peer_l1_hint");
+
+        let omitted: RouterConfig = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(omitted.prefix_home_tokens, 0);
+        assert_eq!(
+            omitted.prefix_home_load_slack,
+            DEFAULT_PREFIX_HOME_LOAD_SLACK
+        );
+        assert!(!omitted.enable_peer_l1_hint);
+
+        value["prefix_home_tokens"] = serde_json::json!(64);
+        value["prefix_home_load_slack"] = serde_json::json!(2);
+        value["enable_peer_l1_hint"] = serde_json::json!(true);
+        let configured: RouterConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(configured.prefix_home_tokens, 64);
+        assert_eq!(configured.prefix_home_load_slack, 2);
+        assert!(configured.enable_peer_l1_hint);
+    }
+
+    #[test]
+    fn test_cell_groups_and_cross_cell_hint_serde_defaults() {
+        let defaults = RouterConfig::default();
+        assert!(defaults.cell_groups.is_empty());
+        assert!(!defaults.cross_cell_peer_l1_hint);
+
+        let mut value = serde_json::to_value(&defaults).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("cell_groups");
+        obj.remove("cross_cell_peer_l1_hint");
+
+        let omitted: RouterConfig = serde_json::from_value(value.clone()).unwrap();
+        assert!(omitted.cell_groups.is_empty());
+        assert!(!omitted.cross_cell_peer_l1_hint);
+
+        value["cell_groups"] = serde_json::json!({
+            "cell0": ["http://p0:8000", "http://p1:8000"],
+            "cell1": ["http://p2:8000"]
+        });
+        value["cross_cell_peer_l1_hint"] = serde_json::json!(true);
+        let configured: RouterConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(configured.cell_groups.len(), 2);
+        assert_eq!(configured.cell_groups["cell0"].len(), 2);
+        assert!(configured.cross_cell_peer_l1_hint);
+    }
+
+    #[test]
+    fn test_parse_cell_groups_specs() {
+        let parsed = crate::config::parse_cell_groups(&[
+            "cell0=http://p0:8000,http://p1:8000".to_owned(),
+            "cell1=http://p2:8000".to_owned(),
+            "cell0=http://p1:8000,http://p3:8000".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed["cell0"],
+            vec![
+                "http://p0:8000".to_owned(),
+                "http://p1:8000".to_owned(),
+                "http://p3:8000".to_owned(),
+            ]
+        );
+        assert_eq!(parsed["cell1"], vec!["http://p2:8000".to_owned()]);
+
+        // Reject malformed and conflicting cell assignments.
+        for bad in [
+            vec!["no_equals".to_owned()],
+            vec!["=http://p0:8000".to_owned()],
+            vec!["cell0=".to_owned()],
+            vec!["cell0=http://p0:8000,".to_owned()],
+            vec!["cell0=not-a-url".to_owned()],
+            vec![
+                "cell0=http://p0:8000".to_owned(),
+                "cell1=http://p0:8000".to_owned(),
+            ],
+        ] {
+            assert!(
+                crate::config::parse_cell_groups(&bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
     }
 
     #[test]
@@ -2489,6 +2619,11 @@ mod tests {
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
             kv_aware_completion_history: false,
+            prefix_home_tokens: 0,
+            prefix_home_load_slack: DEFAULT_PREFIX_HOME_LOAD_SLACK,
+            enable_peer_l1_hint: false,
+            cell_groups: HashMap::new(),
+            cross_cell_peer_l1_hint: false,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
@@ -2570,6 +2705,11 @@ mod tests {
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
             kv_aware_completion_history: false,
+            prefix_home_tokens: 0,
+            prefix_home_load_slack: DEFAULT_PREFIX_HOME_LOAD_SLACK,
+            enable_peer_l1_hint: false,
+            cell_groups: HashMap::new(),
+            cross_cell_peer_l1_hint: false,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
@@ -2648,6 +2788,11 @@ mod tests {
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
             kv_aware_completion_history: false,
+            prefix_home_tokens: 0,
+            prefix_home_load_slack: DEFAULT_PREFIX_HOME_LOAD_SLACK,
+            enable_peer_l1_hint: false,
+            cell_groups: HashMap::new(),
+            cross_cell_peer_l1_hint: false,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,

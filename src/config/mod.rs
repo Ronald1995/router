@@ -58,3 +58,57 @@ pub fn parse_pd_worker_pairs(
     }
     Ok(pairs)
 }
+
+/// Validate a single worker URL inside a `--cell-group` entry.
+pub(crate) fn is_valid_cell_worker_url(raw: &str) -> bool {
+    if raw.is_empty() || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return false;
+    }
+    let base = crate::backend::strip_dp_suffix(raw);
+    url::Url::parse(base).is_ok_and(|parsed| {
+        matches!(parsed.scheme(), "http" | "https" | "grpc") && parsed.host_str().is_some()
+    })
+}
+
+/// Parse repeatable `--cell-group CELL_ID=URL[,URL...]` specifications into a
+/// `cell_id -> worker_urls` map, merging repeated definitions for the same cell
+/// and rejecting workers assigned to multiple distinct cells.
+pub fn parse_cell_groups(
+    specs: &[String],
+) -> ConfigResult<std::collections::HashMap<String, Vec<String>>> {
+    let mut groups: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut owner_by_url: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for spec in specs {
+        let invalid = || ConfigError::ValidationFailed {
+            reason: format!("--cell-group expects CELL_ID=URL[,URL...], got '{spec}'"),
+        };
+        let (cell_id, raw_urls) = spec.split_once('=').ok_or_else(invalid)?;
+        let cell_id = cell_id.trim();
+        if cell_id.is_empty() || cell_id.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+            return Err(invalid());
+        }
+        let urls: Vec<&str> = raw_urls.split(',').map(str::trim).collect();
+        if urls.is_empty() || urls.iter().any(|u| !is_valid_cell_worker_url(u)) {
+            return Err(invalid());
+        }
+        let entry = groups.entry(cell_id.to_owned()).or_default();
+        for url in urls {
+            let normalized = url.trim_end_matches('/').to_owned();
+            if let Some(existing_cell) = owner_by_url.get(&normalized) {
+                if existing_cell != cell_id {
+                    return Err(ConfigError::ValidationFailed {
+                        reason: format!(
+                            "worker '{url}' cannot belong to both cell '{existing_cell}' and cell '{cell_id}'"
+                        ),
+                    });
+                }
+                continue;
+            }
+            owner_by_url.insert(normalized, cell_id.to_owned());
+            entry.push(url.to_owned());
+        }
+    }
+    Ok(groups)
+}

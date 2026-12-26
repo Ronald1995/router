@@ -68,6 +68,7 @@ impl ConfigValidator {
             Self::validate_program_scheduling(program_scheduling)?;
         }
         Self::validate_epd(config)?;
+        Self::validate_cell_groups(&config.cell_groups)?;
 
         if let Some(discovery) = &config.discovery {
             Self::validate_discovery(discovery, &config.mode)?;
@@ -339,7 +340,51 @@ impl ConfigValidator {
         Ok(())
     }
 
-    /// Validate routing mode configuration
+    fn validate_cell_groups(
+        cell_groups: &std::collections::HashMap<String, Vec<String>>,
+    ) -> ConfigResult<()> {
+        let mut owner_by_url: std::collections::HashMap<String, &str> =
+            std::collections::HashMap::new();
+        for (cell_id, urls) in cell_groups {
+            if cell_id.trim().is_empty()
+                || cell_id.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+            {
+                return Err(ConfigError::InvalidValue {
+                    field: "cell_groups".to_string(),
+                    value: cell_id.clone(),
+                    reason: "Cell ID must be non-empty and contain no whitespace".to_string(),
+                });
+            }
+            if urls.is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    field: "cell_groups".to_string(),
+                    value: cell_id.clone(),
+                    reason: "Each cell group must contain at least one worker URL".to_string(),
+                });
+            }
+            for url in urls {
+                if !crate::config::is_valid_cell_worker_url(url) {
+                    return Err(ConfigError::InvalidValue {
+                        field: "cell_groups".to_string(),
+                        value: url.clone(),
+                        reason: "Cell worker URL must be a valid http://, https://, or grpc:// URL"
+                            .to_string(),
+                    });
+                }
+                let normalized = url.trim_end_matches('/').to_owned();
+                if let Some(existing_cell) = owner_by_url.insert(normalized, cell_id.as_str()) {
+                    if existing_cell != cell_id.as_str() {
+                        return Err(ConfigError::ValidationFailed {
+                            reason: format!(
+                                "worker '{url}' cannot belong to both cell '{existing_cell}' and cell '{cell_id}'"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
     fn validate_mode(mode: &RoutingMode, has_service_discovery: bool) -> ConfigResult<()> {
         match mode {
             RoutingMode::Regular { worker_urls } => {

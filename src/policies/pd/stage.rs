@@ -17,6 +17,19 @@ pub(super) fn select_stage(
     policy: &dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
 ) -> Option<ObservedStageDecision> {
+    select_stage_with_hint(loads, stage, workers, endpoints, indices, policy, context)
+        .map(|(decision, receipt, _)| (decision, receipt))
+}
+
+pub(super) fn select_stage_with_hint(
+    loads: &impl PdReadLoad,
+    stage: Stage,
+    workers: &[Arc<dyn Worker>],
+    endpoints: &[PdEndpoint],
+    indices: &[usize],
+    policy: &dyn LoadBalancingPolicy,
+    context: &PdRequestContext<'_>,
+) -> Option<(StageDecision, Option<KvDecisionReceipt>, Option<String>)> {
     let policy_input = context.legacy_policy_input;
     let kv_aware = kv_aware_ops(policy).is_some();
     let decision_started = (kv_aware && !context.probe).then(std::time::Instant::now);
@@ -72,20 +85,135 @@ pub(super) fn select_stage(
                 })
                 .collect();
             let occupancy: Vec<_> = projected.iter().map(|worker| worker.load()).collect();
+            let credited_per_candidate: Vec<u64> = inputs
+                .iter()
+                .zip(&work)
+                .map(|((_, tokens, _), estimate)| {
+                    tokens
+                        .iter()
+                        .map(|ids| ids.len() as u64)
+                        .sum::<u64>()
+                        .saturating_sub(estimate.new_prefill_tokens)
+                })
+                .collect();
+            let max_credited = credited_per_candidate.iter().copied().max().unwrap_or(0);
             debug!(version = 1, stage = "prefill", endpoints = ?indices.iter()
                 .map(|&index| &endpoints[index]).collect::<Vec<_>>(), ?costs, ?occupancy,
                 remaining_work = ?work, "P/D token-cost candidates");
             // P follows actual token work across the full eligible pool;
             // decode session affinity must never filter or pin prefill.
-            if let Some(picked) = kv.pick_prefill(&costs, &occupancy) {
-                let (input, tokens, _) = &inputs[picked];
+            let costs_valid =
+                costs.len() == occupancy.len() && costs.iter().all(|cost| cost.is_finite());
+            let topology = kv.cell_topology();
+            let filter_hint = |picked_url: &str, raw_hint: Option<String>| match topology {
+                Some(topo) => topo.filter_peer_hint(picked_url, raw_hint),
+                None => raw_hint.filter(|hint| !hint.is_empty() && hint != picked_url),
+            };
+            let selection = if !costs_valid {
+                None
+            } else if max_credited == 0 && kv.prefix_home_tokens() > 0 {
+                let prefix_key = inputs
+                    .iter()
+                    .find_map(|(_, prompts, _)| prompts.iter().find(|ids| !ids.is_empty()))
+                    .and_then(|ids| {
+                        crate::policies::prefix_home_token_key(
+                            ids,
+                            kv.prefix_home_tokens(),
+                            context.lora_name,
+                            context.cache_salt,
+                        )
+                    });
+                let all_positions: Vec<usize> = (0..projected.len()).collect();
+                let home_with_cell = prefix_key.as_deref().and_then(|key| match topology {
+                    Some(topo) => topo.two_level_prefix_home(&projected, &all_positions, key),
+                    None => crate::policies::rendezvous_hrw_position(
+                        projected.iter().map(|worker| worker.url()),
+                        key,
+                    )
+                    .map(|pos| (pos, None)),
+                });
+                if let Some((home, cell_positions)) = home_with_cell {
+                    let min_occupancy = occupancy.iter().copied().min().unwrap_or(0);
+                    if occupancy[home] <= min_occupancy.saturating_add(kv.prefix_home_load_slack())
+                    {
+                        Some((home, None, Some("pinned"), None))
+                    } else {
+                        let intra_cell_pick = cell_positions.as_deref().and_then(|cell_pos| {
+                            let cell_min = cell_pos.iter().map(|&i| occupancy[i]).min()?;
+                            if cell_min <= min_occupancy.saturating_add(kv.prefix_home_load_slack())
+                            {
+                                let cell_costs: Vec<f64> =
+                                    cell_pos.iter().map(|&i| costs[i]).collect();
+                                let cell_occ: Vec<usize> =
+                                    cell_pos.iter().map(|&i| occupancy[i]).collect();
+                                kv.pick_prefill(&cell_costs, &cell_occ)
+                                    .map(|offset| cell_pos[offset])
+                            } else {
+                                None
+                            }
+                        });
+                        let spilled_cell = cell_positions.is_some() && intra_cell_pick.is_none();
+                        let picked = match intra_cell_pick {
+                            Some(pos) => Some(pos),
+                            None => kv.pick_prefill(&costs, &occupancy),
+                        };
+                        picked.map(|picked| {
+                            let raw_hint =
+                                (picked != home).then(|| projected[home].url().to_owned());
+                            let hint = filter_hint(projected[picked].url(), raw_hint);
+                            let ph_outcome = if spilled_cell {
+                                "cell_spillover"
+                            } else {
+                                "overload_shed"
+                            };
+                            let hint_reason = hint.is_some().then_some("prefix_home_overload");
+                            (picked, hint, Some(ph_outcome), hint_reason)
+                        })
+                    }
+                } else {
+                    kv.pick_prefill(&costs, &occupancy)
+                        .map(|picked| (picked, None, None, None))
+                }
+            } else {
+                kv.pick_prefill(&costs, &occupancy).map(|picked| {
+                    let raw_hint =
+                        if max_credited > 0 && credited_per_candidate[picked] < max_credited {
+                            let picked_cell = topology
+                                .and_then(|topo| topo.cell_of(projected[picked].as_ref()));
+                            (0..projected.len())
+                                .filter(|&i| i != picked && credited_per_candidate[i] == max_credited)
+                                .min_by(|&a, &b| {
+                                    let a_remote = u8::from(
+                                        picked_cell.is_some()
+                                            && topology.and_then(|topo| {
+                                                topo.cell_of(projected[a].as_ref())
+                                            }) != picked_cell,
+                                    );
+                                    let b_remote = u8::from(
+                                        picked_cell.is_some()
+                                            && topology.and_then(|topo| {
+                                                topo.cell_of(projected[b].as_ref())
+                                            }) != picked_cell,
+                                    );
+                                    a_remote
+                                        .cmp(&b_remote)
+                                        .then_with(|| occupancy[a].cmp(&occupancy[b]))
+                                        .then_with(|| projected[a].url().cmp(projected[b].url()))
+                                })
+                                .map(|owner| projected[owner].url().to_owned())
+                        } else {
+                            None
+                        };
+                    let hint = filter_hint(projected[picked].url(), raw_hint);
+                    let hint_reason = hint.is_some().then_some("kv_cost_shed");
+                    (picked, hint, None, hint_reason)
+                })
+            };
+            if let Some((picked, prefill_peer_hint, prefix_home_outcome, hint_reason)) = selection {
+                let (input, _, _) = &inputs[picked];
                 let estimate = work[picked];
                 let new_tokens = estimate.new_prefill_tokens;
-                let credited_tokens = tokens
-                    .iter()
-                    .map(|ids| ids.len() as u64)
-                    .sum::<u64>()
-                    .saturating_sub(new_tokens);
+                let credited_tokens = credited_per_candidate[picked];
                 let outcome = if !estimate.placement_verified {
                     "unverified_identity"
                 } else {
@@ -95,6 +223,16 @@ pub(super) fn select_stage(
                     crate::metrics::RouterMetrics::record_prefix_routing_decision(
                         "kv_aware", "prefill", outcome,
                     );
+                    if let Some(ph_outcome) = prefix_home_outcome {
+                        crate::metrics::RouterMetrics::record_prefix_home_decision(
+                            "prefill", ph_outcome,
+                        );
+                    }
+                    if let Some(reason) = hint_reason {
+                        crate::metrics::RouterMetrics::record_peer_l1_hint_emitted(
+                            "prefill", "kv_aware", reason,
+                        );
+                    }
                 }
                 projected[picked].record_policy_decision(policy.name());
                 return Some((
@@ -128,6 +266,7 @@ pub(super) fn select_stage(
                             started,
                         )
                     }),
+                    prefill_peer_hint,
                 ));
             }
             // pick_prefill refused the candidates (non-finite or misaligned
@@ -140,7 +279,9 @@ pub(super) fn select_stage(
         }
     }
     let mut decode_prices_used = false;
-    let (picked, affinity_outcome, affinity_binding) = if stage == Stage::Decode && kv_aware {
+    let (picked, affinity_outcome, affinity_binding, peer_hint) = if stage == Stage::Decode
+        && kv_aware
+    {
         // Decode never queries placement or applies the P temperature:
         // deterministic minimum occupancy with rotating equal-load ties, and
         // the optional decode session binding on top.
@@ -174,6 +315,7 @@ pub(super) fn select_stage(
             pick.index,
             context.affinity_key.is_some().then_some(pick.outcome),
             pick.binding,
+            None,
         )
     } else if stage == Stage::Prefill && kv_aware {
         // Unknown token work or refused costs use projected occupancy,
@@ -186,7 +328,7 @@ pub(super) fn select_stage(
             .enumerate()
             .min_by_key(|(_, worker)| worker.load())
             .map(|(index, _)| index)?;
-        (picked, None, None)
+        (picked, None, None, None)
     } else if let Some(cache) = policy
         .as_any()
         .downcast_ref::<crate::policies::CacheAwarePolicy>()
@@ -196,21 +338,19 @@ pub(super) fn select_stage(
         } else {
             context.decode_cache
         };
-        let picked = cache.select_prepared(
-            &projected,
-            prepared,
-            if stage == Stage::Prefill {
-                "prefill"
-            } else {
-                "decode"
-            },
-            context.probe,
-        )?;
-        (picked, None, None)
+        let (picked, peer_hint) = if stage == Stage::Prefill {
+            cache.select_prepared_with_hint(&projected, prepared, "prefill", context.probe)?
+        } else {
+            (
+                cache.select_prepared(&projected, prepared, "decode", context.probe)?,
+                None,
+            )
+        };
+        (picked, None, None, peer_hint)
     } else {
         let picked =
             policy.select_worker_with_headers(&projected, policy_input, context.headers)?;
-        (picked, None, None)
+        (picked, None, None, None)
     };
     let decision_outcome = if affinity_outcome == Some("sticky_hit") {
         "sticky_hit"
@@ -330,5 +470,6 @@ pub(super) fn select_stage(
                 started,
             )
         }),
+        peer_hint,
     ))
 }

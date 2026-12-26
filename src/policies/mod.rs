@@ -9,6 +9,7 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 mod cache_aware;
+mod cell;
 mod consistent_hash;
 mod factory;
 mod kv_aware;
@@ -25,11 +26,12 @@ mod sticky_least_loaded;
 pub(crate) use cache_aware::cache_aware_policy;
 pub use cache_aware::PreparedCacheSelection;
 pub use cache_aware::{CacheAwareCandidate, CacheAwarePlacement, CacheAwarePolicy};
+pub use cell::CellTopology;
 pub use consistent_hash::ConsistentHashPolicy;
 pub use consistent_hash::VIRTUAL_NODES_PER_WORKER;
 pub use factory::PolicyFactory;
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
-pub(crate) use kv_aware::kv_aware_policy;
+pub(crate) use kv_aware::{kv_aware_policy, select_with_kv_observation_and_history};
 #[doc(hidden)]
 pub use kv_aware::PdWorkPrices;
 pub use kv_aware::{
@@ -41,10 +43,9 @@ pub use kv_aware::{
     WorkerTokenInputs,
 };
 pub(crate) use kv_aware::{
-    register_kv_target_for_policy, select_with_kv_observation,
-    select_with_kv_observation_and_history, CompletionHistoryRequest, HistoryObservation,
-    HistoryPlugin, ObservedKvSelection, ObservedPrefillWork, QualifiedKvInput, SelectionIdentity,
-    ValidatedWorkPrices,
+    register_kv_target_for_policy, select_with_kv_observation, select_with_kv_observation_and_hint,
+    CompletionHistoryRequest, HistoryObservation, HistoryPlugin, ObservedKvSelection,
+    ObservedPrefillWork, QualifiedKvInput, SelectionIdentity, ValidatedWorkPrices,
 };
 pub use least_load::{least_by_load, LeastLoadPolicy};
 pub use power_of_two::PowerOfTwoPolicy;
@@ -304,6 +305,94 @@ pub(crate) fn normalize_model_key(model_id: &str) -> &str {
     } else {
         model_id
     }
+}
+
+/// Return the cell topology attached to a policy, if any.
+pub(crate) fn policy_cell_topology(policy: &dyn LoadBalancingPolicy) -> Option<&CellTopology> {
+    if let Some(cache) = cache_aware_policy(policy) {
+        return Some(cache.cell_topology());
+    }
+    if let Some(kv) = kv_aware::kv_aware_policy(policy) {
+        return Some(kv.cell_topology());
+    }
+    None
+}
+
+/// Return the Prefix-Home load slack attached to a policy, or the default slack.
+pub(crate) fn policy_prefix_home_load_slack(policy: &dyn LoadBalancingPolicy) -> usize {
+    if let Some(cache) = cache_aware_policy(policy) {
+        return cache.prefix_home_load_slack();
+    }
+    if let Some(kv) = kv_aware::kv_aware_policy(policy) {
+        return kv.prefix_home_load_slack();
+    }
+    crate::config::DEFAULT_PREFIX_HOME_LOAD_SLACK
+}
+
+/// Build the identity scope prefix shared by `cache_aware` and `kv_aware`
+/// Prefix-Home keys so LoRA and cache-salt scopes hash independently.
+pub(crate) fn prefix_home_scope_prefix(
+    lora_name: Option<&str>,
+    cache_salt: Option<&str>,
+) -> Option<String> {
+    if lora_name.is_some() || cache_salt.is_some() {
+        use sha2::{Digest, Sha256};
+        let identity = serde_json::to_vec(&(lora_name, cache_salt)).ok()?;
+        Some(format!("\0ca:s:{:x}:", Sha256::digest(identity)))
+    } else {
+        Some(String::new())
+    }
+}
+
+/// Encode the leading `max_tokens` prompt tokens (plus any identity scope
+/// prefix) into the canonical Prefix-Home key shared by `cache_aware` and
+/// `kv_aware`.
+pub(crate) fn prefix_home_token_key(
+    tokens: &[u32],
+    max_tokens: usize,
+    lora_name: Option<&str>,
+    cache_salt: Option<&str>,
+) -> Option<Vec<u8>> {
+    if max_tokens == 0 || tokens.is_empty() {
+        return None;
+    }
+    let scope_prefix = prefix_home_scope_prefix(lora_name, cache_salt)?;
+    let leading = &tokens[..tokens.len().min(max_tokens)];
+    Some(
+        crate::protocols::spec::cache_routing::token_ids_with_prefix(leading, &scope_prefix)
+            .into_bytes(),
+    )
+}
+
+/// Highest Random Weight (Rendezvous) hashing over candidate labels.
+/// Returns the 0-based position of the winner; order-independent and remaps
+/// only ~1/N keys on membership change.
+pub(crate) fn rendezvous_hrw_position<'a>(
+    items: impl IntoIterator<Item = &'a str>,
+    prefix_key: &[u8],
+) -> Option<usize> {
+    use sha2::{Digest, Sha256};
+
+    let mut best_pos: Option<usize> = None;
+    let mut best_item: &str = "";
+    let mut best_score = [0u8; 32];
+    for (pos, item) in items.into_iter().enumerate() {
+        let mut hasher = Sha256::new();
+        hasher.update(prefix_key);
+        hasher.update([0u8]);
+        hasher.update(item.as_bytes());
+        let score: [u8; 32] = hasher.finalize().into();
+        let is_better = match best_pos {
+            None => true,
+            Some(_) => score > best_score || (score == best_score && item < best_item),
+        };
+        if is_better {
+            best_score = score;
+            best_item = item;
+            best_pos = Some(pos);
+        }
+    }
+    best_pos
 }
 
 /// Picks uniformly among tied candidates.

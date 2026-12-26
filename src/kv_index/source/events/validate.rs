@@ -155,7 +155,8 @@ pub(in crate::kv_index) fn event_kind_matches(kind: GroupRule, store: &BlockStor
                 && store.kv_cache_spec_sliding_window.is_none()
         }
         GroupRule::CompressedFullAttention { .. } => {
-            spec == Some("mla_attention") && store.kv_cache_spec_sliding_window.is_none()
+            matches!(spec, Some("full_attention") | Some("mla_attention"))
+                && store.kv_cache_spec_sliding_window.is_none()
         }
         GroupRule::Checkpoint => {
             spec == Some("mamba") && store.kv_cache_spec_sliding_window.is_none()

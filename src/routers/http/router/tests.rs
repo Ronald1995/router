@@ -2583,6 +2583,7 @@ async fn test_inference_and_get_paths_strip_connection_headers() {
                 history: None,
                 request_body: None,
                 traffic: None,
+                peer_hint: None,
             },
             None,
         )
@@ -4419,6 +4420,7 @@ fn create_test_regular_router() -> Router {
         kv_reconcile_handle: None,
         kv_membership: Default::default(),
         kv_aware_session_affinity_ttl_secs: None,
+        enable_peer_l1_hint: false,
         completion_history: None,
         prefix_preparation_timeout: Duration::from_secs(1),
         program_scheduler: None,
@@ -4460,6 +4462,7 @@ fn create_test_grpc_router() -> Router {
         kv_reconcile_handle: None,
         kv_membership: Default::default(),
         kv_aware_session_affinity_ttl_secs: None,
+        enable_peer_l1_hint: false,
         completion_history: None,
         prefix_preparation_timeout: Duration::from_secs(1),
         program_scheduler: None,
@@ -5428,6 +5431,7 @@ async fn http_completion_stream_requires_complete_model_output() {
                 history: None,
                 request_body: None,
                 traffic: None,
+                peer_hint: None,
             },
             None,
         )
@@ -5691,6 +5695,7 @@ async fn http_completion_nonoutput_cancel_and_error_isolate_admitted_load() {
                     history: None,
                     request_body: None,
                     traffic: None,
+                    peer_hint: None,
                 },
                 None,
             )
@@ -6418,6 +6423,7 @@ fn create_test_consistent_hash_router() -> Router {
         kv_reconcile_handle: None,
         kv_membership: Default::default(),
         kv_aware_session_affinity_ttl_secs: None,
+        enable_peer_l1_hint: false,
         completion_history: None,
         prefix_preparation_timeout: Duration::from_secs(1),
         program_scheduler: None,
@@ -7455,6 +7461,7 @@ async fn stalled_stream_response(worker: &FailingStreamWorker) -> Response {
                 history: None,
                 request_body: None,
                 traffic: None,
+                peer_hint: None,
             },
             None,
         )
@@ -7610,6 +7617,7 @@ async fn assert_stalled_client_is_cut_off(transparent: bool) {
                     history: None,
                     request_body: None,
                     traffic: None,
+                    peer_hint: None,
                 },
                 None,
             )
@@ -8822,4 +8830,108 @@ async fn test_health_waits_stop_at_startup_timeout() {
         .unwrap_err();
 
     silent_server.abort();
+}
+
+#[tokio::test]
+async fn regular_http_dispatch_emits_peer_l1_hint_only_when_enabled_and_not_self() {
+    use axum::{routing::post, Json};
+
+    for (enabled, hint_owner_self, expect_header) in [
+        (true, false, true),
+        (false, false, false),
+        (true, true, false),
+    ] {
+        let seen = Arc::new(std::sync::Mutex::new(None::<String>));
+        let cap = seen.clone();
+        let app = axum::Router::new().route(
+            "/v1/completions",
+            post(move |headers: HeaderMap| {
+                let cap = cap.clone();
+                async move {
+                    *cap.lock().unwrap() = headers
+                        .get(PEER_L1_HINT_HEADER)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    Json(serde_json::json!({
+                        "id": "cmpl-regular",
+                        "object": "text_completion",
+                        "choices": [{"text": "ok"}]
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let worker_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut router = create_test_regular_router();
+        router.enable_peer_l1_hint = enabled;
+        let hint_value = if hint_owner_self {
+            worker_url.as_str()
+        } else {
+            "http://peer-owner:8000"
+        };
+
+        // Typed dispatch path
+        let response = router
+            .send_typed_request(
+                &serde_json::json!({"model": "test", "prompt": "hi", "max_tokens": 1}),
+                TypedDispatch {
+                    headers: None,
+                    route: "/v1/completions",
+                    worker_url: &worker_url,
+                    is_stream: false,
+                    worker_key_overrides_auth: false,
+                    completion: None,
+                    load: RequestLoadGuard::new(None, None),
+                    prepared: None,
+                    history: None,
+                    request_body: None,
+                    traffic: None,
+                    peer_hint: Some(hint_value),
+                },
+                None,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            seen.lock().unwrap().as_deref(),
+            expect_header.then_some("http://peer-owner:8000"),
+            "typed: enabled={enabled}, hint_owner_self={hint_owner_self}"
+        );
+
+        // Transparent dispatch path
+        *seen.lock().unwrap() = None;
+        let worker: Arc<dyn Worker> =
+            Arc::new(BasicWorker::new(worker_url.clone(), WorkerType::Regular));
+        let attempt = WorkerAttempt {
+            worker,
+            load: RequestLoadGuard::new(None, None),
+            decision_trace: None,
+            history: None,
+            peer_hint: Some(hint_value.to_owned()),
+        };
+        let response = router
+            .send_transparent_request(
+                dispatch::TransparentDispatch {
+                    headers: None,
+                    path: "/v1/completions",
+                    method: &Method::POST,
+                    body: serde_json::json!({"model": "test", "prompt": "hi", "max_tokens": 1}),
+                    is_stream: false,
+                    start: Instant::now(),
+                },
+                attempt,
+                None,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            seen.lock().unwrap().as_deref(),
+            expect_header.then_some("http://peer-owner:8000"),
+            "transparent: enabled={enabled}, hint_owner_self={hint_owner_self}"
+        );
+
+        server.abort();
+    }
 }

@@ -73,6 +73,11 @@ struct Router {
     kv_penalty_disk: f64,
     kv_aware_session_affinity_ttl_secs: Option<u64>,
     kv_aware_completion_history: bool,
+    prefix_home_tokens: usize,
+    prefix_home_load_slack: usize,
+    enable_peer_l1_hint: bool,
+    cell_group: Vec<String>,
+    cross_cell_peer_l1_hint: bool,
     session_affinity: config::SessionAffinityMode,
     session_affinity_ttl_secs: u64,
     prefix_preparation_timeout_ms: u64,
@@ -316,6 +321,11 @@ impl Router {
             disable_circuit_breaker: self.disable_circuit_breaker,
             kv_aware_session_affinity_ttl_secs: self.kv_aware_session_affinity_ttl_secs,
             kv_aware_completion_history: self.kv_aware_completion_history,
+            prefix_home_tokens: self.prefix_home_tokens,
+            prefix_home_load_slack: self.prefix_home_load_slack,
+            enable_peer_l1_hint: self.enable_peer_l1_hint,
+            cell_groups: config::parse_cell_groups(&self.cell_group)?,
+            cross_cell_peer_l1_hint: self.cross_cell_peer_l1_hint,
             session_affinity: self.session_affinity,
             session_affinity_ttl_secs: self.session_affinity_ttl_secs,
             prefix_preparation_timeout_ms: self.prefix_preparation_timeout_ms,
@@ -460,7 +470,12 @@ impl Router {
         pd_bypass_p_busy_ratio = None,
         worker_metric_label = String::from("slot"),
         allow_plaintext_grpc_worker_auth = false,
-        kv_aware_completion_history = false
+        kv_aware_completion_history = false,
+        prefix_home_tokens = 0,
+        prefix_home_load_slack = 4,
+        enable_peer_l1_hint = false,
+        cell_group = vec![],
+        cross_cell_peer_l1_hint = false
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -556,6 +571,11 @@ impl Router {
         worker_metric_label: String,
         allow_plaintext_grpc_worker_auth: bool,
         kv_aware_completion_history: bool,
+        prefix_home_tokens: usize,
+        prefix_home_load_slack: usize,
+        enable_peer_l1_hint: bool,
+        cell_group: Vec<String>,
+        cross_cell_peer_l1_hint: bool,
     ) -> PyResult<Self> {
         use clap::ValueEnum;
         let worker_metric_label = config::WorkerMetricLabel::from_str(&worker_metric_label, false)
@@ -595,6 +615,11 @@ impl Router {
             kv_penalty_disk,
             kv_aware_session_affinity_ttl_secs,
             kv_aware_completion_history,
+            prefix_home_tokens,
+            prefix_home_load_slack,
+            enable_peer_l1_hint,
+            cell_group,
+            cross_cell_peer_l1_hint,
             session_affinity,
             session_affinity_ttl_secs,
             prefix_preparation_timeout_ms,

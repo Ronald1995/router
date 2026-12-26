@@ -1,9 +1,9 @@
 //! Factory for creating load balancing policies
 
 use super::{
-    CacheAwareConfig, CacheAwarePolicy, ConsistentHashPolicy, CostParams, KvAffinityTable,
-    KvAwarePolicy, LeastLoadPolicy, LoadBalancingPolicy, PowerOfTwoPolicy, RandomPolicy,
-    RendezvousHashPolicy, RoundRobinPolicy, StickyLeastLoadedPolicy, TransferCredits,
+    CacheAwareConfig, CacheAwarePolicy, CellTopology, ConsistentHashPolicy, CostParams,
+    KvAffinityTable, KvAwarePolicy, LeastLoadPolicy, LoadBalancingPolicy, PowerOfTwoPolicy,
+    RandomPolicy, RendezvousHashPolicy, RoundRobinPolicy, StickyLeastLoadedPolicy, TransferCredits,
 };
 use crate::config::PolicyConfig;
 use std::sync::Arc;
@@ -23,6 +23,40 @@ impl PolicyFactory {
         config: &PolicyConfig,
         kv_affinity_table: Option<&Arc<KvAffinityTable>>,
     ) -> Arc<dyn LoadBalancingPolicy> {
+        Self::create_from_config_with_prefix_home(
+            config,
+            kv_affinity_table,
+            0,
+            crate::config::DEFAULT_PREFIX_HOME_LOAD_SLACK,
+        )
+    }
+
+    /// Create a policy from configuration, wiring router-level Prefix-Home
+    /// settings into `CacheAwarePolicy` and `KvAwarePolicy` instances.
+    pub fn create_from_config_with_prefix_home(
+        config: &PolicyConfig,
+        kv_affinity_table: Option<&Arc<KvAffinityTable>>,
+        prefix_home_tokens: usize,
+        prefix_home_load_slack: usize,
+    ) -> Arc<dyn LoadBalancingPolicy> {
+        Self::create_from_config_with_topology(
+            config,
+            kv_affinity_table,
+            prefix_home_tokens,
+            prefix_home_load_slack,
+            Arc::new(CellTopology::default()),
+        )
+    }
+
+    /// Create a policy from configuration, wiring router-level Prefix-Home and
+    /// soft cell-affinity topology into `CacheAwarePolicy` and `KvAwarePolicy`.
+    pub fn create_from_config_with_topology(
+        config: &PolicyConfig,
+        kv_affinity_table: Option<&Arc<KvAffinityTable>>,
+        prefix_home_tokens: usize,
+        prefix_home_load_slack: usize,
+        cell_topology: Arc<CellTopology>,
+    ) -> Arc<dyn LoadBalancingPolicy> {
         match config {
             PolicyConfig::Random => Arc::new(RandomPolicy::new()),
             PolicyConfig::RoundRobin => Arc::new(RoundRobinPolicy::new()),
@@ -41,7 +75,11 @@ impl PolicyFactory {
                     eviction_interval_secs: *eviction_interval_secs,
                     max_tree_size: *max_tree_size,
                 };
-                Arc::new(CacheAwarePolicy::with_config(config))
+                Arc::new(
+                    CacheAwarePolicy::with_config(config)
+                        .with_prefix_home(prefix_home_tokens, prefix_home_load_slack)
+                        .with_cell_topology(cell_topology),
+                )
             }
             PolicyConfig::KvAware {
                 router_temperature,
@@ -59,7 +97,9 @@ impl PolicyFactory {
                         disk: *kv_penalty_disk,
                     },
                     ..CostParams::default()
-                });
+                })
+                .with_prefix_home(prefix_home_tokens, prefix_home_load_slack)
+                .with_cell_topology(cell_topology);
                 if let Some(table) = kv_affinity_table {
                     policy = policy.with_shared_affinity(Arc::clone(table));
                 }
@@ -208,5 +248,38 @@ mod tests {
         assert!(PolicyFactory::create_by_name("rendezvous_hash").is_some());
         assert!(PolicyFactory::create_by_name("RendezvousHash").is_some());
         assert!(PolicyFactory::create_by_name("unknown").is_none());
+    }
+
+    #[test]
+    fn test_create_from_config_with_prefix_home() {
+        let config = PolicyConfig::CacheAware {
+            cache_threshold: 0.5,
+            balance_abs_threshold: 32,
+            balance_rel_threshold: 1.5,
+            eviction_interval_secs: 0,
+            max_tree_size: 1000,
+        };
+        let policy = PolicyFactory::create_from_config_with_prefix_home(&config, None, 64, 2);
+        let cache = policy
+            .as_any()
+            .downcast_ref::<CacheAwarePolicy>()
+            .expect("factory builds a CacheAwarePolicy");
+        assert_eq!(cache.prefix_home_tokens(), 64);
+        assert_eq!(cache.prefix_home_load_slack(), 2);
+
+        let kv_config = PolicyConfig::KvAware {
+            router_temperature: 0.0,
+            kv_penalty_host: 0.8,
+            kv_penalty_external: 0.6,
+            kv_penalty_disk: 0.3,
+            static_kv_event_sources: Default::default(),
+        };
+        let kv_policy = PolicyFactory::create_from_config_with_prefix_home(&kv_config, None, 64, 2);
+        let kv = kv_policy
+            .as_any()
+            .downcast_ref::<KvAwarePolicy>()
+            .expect("factory builds a KvAwarePolicy");
+        assert_eq!(kv.prefix_home_tokens(), 64);
+        assert_eq!(kv.prefix_home_load_slack(), 2);
     }
 }

@@ -86,6 +86,10 @@ struct DecodeResponseContext<'a> {
     request: &'a Value,
 }
 
+/// HTTP header emitted on PD prefill requests when load shedding routes a
+/// request away from its warm cache or Prefix-Home owner.
+pub(super) const PEER_L1_HINT_HEADER: &str = "X-Peer-L1-Hint";
+
 /// A concurrent dispatch plan: the prepared stage
 /// requests, their target workers, and the vLLM coordination request ID.
 struct ConcurrentDispatch {
@@ -94,6 +98,7 @@ struct ConcurrentDispatch {
     prefill_worker: Arc<dyn Worker>,
     decode_worker: Arc<dyn Worker>,
     request_id: String,
+    peer_hint: Option<String>,
 }
 
 struct GrpcPdWorkers {
@@ -139,6 +144,9 @@ struct PdRuntime {
     intra_node_data_parallel_size: usize,
     /// KV connector type
     kv_connector: KvConnector,
+    /// Emit `X-Peer-L1-Hint` on prefill requests when load shedding overrides a
+    /// warm cache or Prefix-Home owner.
+    enable_peer_l1_hint: bool,
     prefill_bypass: std::sync::OnceLock<Arc<prefill_bypass::PrefillBypass>>,
     /// Startup-only bootstrap table keyed by port and transport base URL.
     /// Ranks sharing both keys use the engine IDs reported by that bootstrap.
@@ -1922,6 +1930,7 @@ impl VllmPDRouter {
                     use_discovery: true,
                     intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                     kv_connector,
+                    enable_peer_l1_hint: ctx.router_config.enable_peer_l1_hint,
                     prefill_bypass: Default::default(),
                     // No static prefills in discovery mode; this stays empty.
                     // Runtime Mooncake registration is tracked in #209.
@@ -2050,6 +2059,7 @@ impl VllmPDRouter {
                     use_discovery: false,
                     intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                     kv_connector,
+                    enable_peer_l1_hint: ctx.router_config.enable_peer_l1_hint,
                     prefill_bypass: Default::default(),
                     mooncake_prefill_info: Arc::new(mooncake_prefill_info),
                     nixl_prefill_info: RwLock::new(HashMap::new()),
@@ -2762,6 +2772,7 @@ mod tests {
                     "/v1/completions",
                     None,
                     attempt,
+                    None,
                     None,
                     None,
                 )
@@ -3878,6 +3889,7 @@ mod tests {
                                     decode: decision(&decode),
                                     prefill_trace: None,
                                     decode_trace: None,
+                                    prefill_peer_hint: None,
                                 },
                                 Some(prediction()),
                             ))
@@ -3896,6 +3908,7 @@ mod tests {
                         "/v1/completions",
                         None,
                         attempt,
+                        None,
                         None,
                         None,
                     ),
@@ -5347,6 +5360,7 @@ mod tests {
                 "/v1/completions",
                 None,
                 attempt.clone(),
+                None,
                 None,
                 None,
             );
@@ -7908,6 +7922,7 @@ mod tests {
                         prefill_worker: request_prefill,
                         decode_worker: request_decode,
                         request_id: "cancelled-request".to_string(),
+                        peer_hint: None,
                     },
                     "/v1/chat/completions",
                     None,
@@ -8570,6 +8585,98 @@ mod tests {
                 );
                 decode.decrement_load();
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_l1_hint_header_is_emitted_only_on_prefill_when_enabled() {
+        for (enabled, hint_owner_self, expect_header) in [
+            (true, false, true),
+            (false, false, false),
+            (true, true, false),
+        ] {
+            let prefill_seen = Arc::new(std::sync::Mutex::new(None::<String>));
+            let decode_seen = Arc::new(std::sync::Mutex::new(None::<String>));
+            let p_cap = prefill_seen.clone();
+            let prefill_url = spawn_test_server(axum::Router::new().fallback(
+                move |headers: axum::http::HeaderMap| {
+                    let cap = p_cap.clone();
+                    async move {
+                        *cap.lock().unwrap() = headers
+                            .get(PEER_L1_HINT_HEADER)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        axum::Json(json!({"kv_transfer_params": {}}))
+                    }
+                },
+            ))
+            .await;
+            let d_cap = decode_seen.clone();
+            let decode_url = spawn_test_server(axum::Router::new().fallback(
+                move |headers: axum::http::HeaderMap| {
+                    let cap = d_cap.clone();
+                    async move {
+                        *cap.lock().unwrap() = headers
+                            .get(PEER_L1_HINT_HEADER)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        axum::Json(json!({
+                            "id": "cmpl-test",
+                            "object": "text_completion",
+                            "choices": [{"text": "ok"}]
+                        }))
+                    }
+                },
+            ))
+            .await;
+
+            let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                prefill_url.clone(),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ));
+            let decode: Arc<dyn Worker> =
+                Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
+
+            let mut router = test_vllm_pd_router().await;
+            router.runtime.enable_peer_l1_hint = enabled;
+            let attempt = router
+                .runtime
+                .pd_router
+                .pd_load
+                .admit_bound(prefill.clone(), decode.clone());
+            let hint_value = if hint_owner_self {
+                prefill_url.as_str()
+            } else {
+                "http://peer-owner:8000"
+            };
+
+            let response = router
+                .runtime
+                .process_vllm_two_stage_request(
+                    json!({"model": "test", "prompt": "hello", "max_tokens": 1, "stream": false}),
+                    prefill,
+                    decode,
+                    "/v1/completions",
+                    None,
+                    attempt,
+                    None,
+                    None,
+                    Some(hint_value),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                prefill_seen.lock().unwrap().as_deref(),
+                expect_header.then_some("http://peer-owner:8000"),
+                "enabled={enabled}, hint_owner_self={hint_owner_self}"
+            );
+            assert!(
+                decode_seen.lock().unwrap().is_none(),
+                "X-Peer-L1-Hint must never be sent to decode"
+            );
         }
     }
 }

@@ -342,10 +342,14 @@ struct TypedDispatch<'a> {
     /// Body to forward instead of `typed_req` (usage-injected HTTP stream).
     request_body: Option<serde_json::Value>,
     traffic: Option<UserTraffic>,
+    peer_hint: Option<&'a str>,
 }
 
 /// Lowercase name of the header that carries the router-selected DP rank.
 const DP_RANK_HEADER: &str = "x-data-parallel-rank";
+/// HTTP header emitted on Regular HTTP requests when load shedding routes a
+/// request away from its warm cache or Prefix-Home owner.
+pub(super) const PEER_L1_HINT_HEADER: &str = "X-Peer-L1-Hint";
 
 /// Regular router that uses injected load balancing policies
 #[derive(Debug)]
@@ -363,6 +367,7 @@ pub struct Router {
     retry_config: RetryConfig,
     circuit_breaker_config: CircuitBreakerConfig,
     kv_aware_session_affinity_ttl_secs: Option<u64>,
+    enable_peer_l1_hint: bool,
     completion_history: Option<HistoryPlugin>,
     prefix_preparation_timeout: Duration,
     health_config: HealthConfig,
@@ -893,6 +898,7 @@ impl Router {
             kv_aware_session_affinity_ttl_secs: ctx
                 .router_config
                 .kv_aware_session_affinity_ttl_secs,
+            enable_peer_l1_hint: ctx.router_config.enable_peer_l1_hint,
             completion_history,
             prefix_preparation_timeout: ctx.router_config.prefix_preparation_timeout(),
             health_config,
@@ -1925,6 +1931,7 @@ impl Router {
                     load,
                     decision_trace,
                     history: observation,
+                    peer_hint,
                 } = WorkerAttempt::start(selection, policy.as_ref(), program_completion.is_some());
                 let history = history.zip(observation).map(|(capture, observation)| {
                     capture.bind(
@@ -1949,6 +1956,7 @@ impl Router {
                             history,
                             request_body: injected_body.clone(),
                             traffic: UserTraffic::begin(worker.as_ref()),
+                            peer_hint: peer_hint.as_deref(),
                         },
                         program_completion,
                     )

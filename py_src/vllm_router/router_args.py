@@ -130,6 +130,13 @@ class RouterArgs:
     # Explicit opt-in for credentials over plaintext gRPC; preserve positional slots.
     allow_plaintext_grpc_worker_auth: bool = False
     kv_aware_completion_history: bool = False
+    # Prefix-Home cold-miss placement and Peer-L1 load-shedding hint; preserve positional slots.
+    prefix_home_tokens: int = 0
+    prefix_home_load_slack: int = 4
+    enable_peer_l1_hint: bool = False
+    # Soft cell-affinity topology and cross-cell Peer-L1 hint gate; preserve positional slots.
+    cell_group: List[str] = dataclasses.field(default_factory=list)
+    cross_cell_peer_l1_hint: bool = False
 
     @staticmethod
     def add_cli_args(
@@ -297,6 +304,42 @@ class RouterArgs:
             action="store_true",
             default=RouterArgs.kv_aware_completion_history,
             help="Use bounded prefix history to break eligible Regular kv_aware ties",
+        )
+        parser.add_argument(
+            f"--{prefix}prefix-home-tokens",
+            type=int,
+            default=RouterArgs.prefix_home_tokens,
+            help="Number of leading prompt tokens used for Rendezvous-hash "
+            "Prefix-Home cold-miss placement in cache_aware (0 disables).",
+        )
+        parser.add_argument(
+            f"--{prefix}prefix-home-load-slack",
+            type=int,
+            default=RouterArgs.prefix_home_load_slack,
+            help="Maximum extra in-flight requests above pool minimum load "
+            "before a Prefix-Home owner sheds traffic to the least-loaded worker.",
+        )
+        parser.add_argument(
+            f"--{prefix}enable-peer-l1-hint",
+            action="store_true",
+            default=RouterArgs.enable_peer_l1_hint,
+            help="Emit X-Peer-L1-Hint on PD prefill and Regular HTTP requests when load "
+            "shedding overrides a warm cache or Prefix-Home owner.",
+        )
+        parser.add_argument(
+            f"--{prefix}cell-group",
+            action="append",
+            default=[],
+            metavar="CELL_ID=URL[,URL...]",
+            help="Map a soft-affinity cell ID to one or more worker URLs for "
+            "two-level Rendezvous placement; repeat per cell.",
+        )
+        parser.add_argument(
+            f"--{prefix}cross-cell-peer-l1-hint",
+            action="store_true",
+            default=RouterArgs.cross_cell_peer_l1_hint,
+            help="Allow X-Peer-L1-Hint across cell boundaries on cross-cell "
+            "spillover (default: false, intra-cell hints only).",
         )
         parser.add_argument(
             f"--{prefix}session-affinity",
@@ -826,6 +869,41 @@ class RouterArgs:
             raise ValueError(
                 "prefix_preparation_timeout_ms must be between 1 and 60000"
             )
+
+        if self.prefix_home_tokens < 0:
+            raise ValueError("prefix_home_tokens must be >= 0")
+        if self.prefix_home_load_slack < 0:
+            raise ValueError("prefix_home_load_slack must be >= 0")
+
+        owner_by_url = {}
+        for spec in self.cell_group:
+            if "=" not in spec:
+                raise ValueError(
+                    f"--cell-group expects CELL_ID=URL[,URL...], got {spec!r}"
+                )
+            cell_id, raw_urls = spec.split("=", 1)
+            cell_id = cell_id.strip()
+            if not cell_id or any(ch.isspace() for ch in cell_id):
+                raise ValueError(
+                    f"--cell-group cell ID must be non-empty without whitespace, got {spec!r}"
+                )
+            urls = [u.strip() for u in raw_urls.split(",")]
+            if not urls or any(not u for u in urls):
+                raise ValueError(
+                    f"--cell-group expects non-empty URLs in CELL_ID=URL[,URL...], got {spec!r}"
+                )
+            for url in urls:
+                if not url.startswith(("http://", "https://", "grpc://")):
+                    raise ValueError(
+                        f"--cell-group worker URL must start with http://, https://, or grpc://, got {url!r}"
+                    )
+                normalized = url.rstrip("/")
+                existing = owner_by_url.get(normalized)
+                if existing is not None and existing != cell_id:
+                    raise ValueError(
+                        f"worker {url!r} cannot belong to both cell {existing!r} and cell {cell_id!r}"
+                    )
+                owner_by_url[normalized] = cell_id
 
         if self.wasm_middleware_sha256 and not self.wasm_middleware:
             raise ValueError("wasm_middleware_sha256 requires wasm_middleware")

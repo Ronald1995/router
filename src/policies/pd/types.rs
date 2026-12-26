@@ -164,4 +164,7 @@ pub(crate) struct ObservedPdSelection {
     pub decode: StageDecision,
     pub prefill_trace: Option<KvDecisionTrace>,
     pub decode_trace: Option<KvDecisionTrace>,
+    /// Optional peer-L1 owner URL emitted when Prefill load shedding overrides
+    /// a warm cache or Prefix-Home owner.
+    pub prefill_peer_hint: Option<String>,
 }

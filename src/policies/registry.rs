@@ -5,9 +5,9 @@
 /// All subsequent workers of the same model use the established policy.
 /// When the last worker of a model is removed, the policy mapping is cleaned up.
 use super::{
-    CacheAwareConfig, CacheAwarePolicy, ConsistentHashPolicy, CostParams, KvAffinityTable,
-    KvAwarePolicy, LeastLoadPolicy, LoadBalancingPolicy, PowerOfTwoPolicy, RandomPolicy,
-    RendezvousHashPolicy, RoundRobinPolicy, StickyLeastLoadedPolicy, TransferCredits,
+    CacheAwareConfig, CacheAwarePolicy, CellTopology, ConsistentHashPolicy, CostParams,
+    KvAffinityTable, KvAwarePolicy, LeastLoadPolicy, LoadBalancingPolicy, PowerOfTwoPolicy,
+    RandomPolicy, RendezvousHashPolicy, RoundRobinPolicy, StickyLeastLoadedPolicy, TransferCredits,
 };
 use crate::config::types::PolicyConfig;
 use std::collections::HashMap;
@@ -39,6 +39,13 @@ pub struct PolicyRegistry {
 
     /// Hard session pin for stateless policies. Off until the CLI turns it on.
     session_affinity: Arc<crate::session_affinity::SessionAffinity>,
+
+    /// Router-level Prefix-Home settings applied to `cache_aware` and `kv_aware` policies.
+    prefix_home_tokens: usize,
+    prefix_home_load_slack: usize,
+
+    /// Optional soft cell-affinity topology applied to `cache_aware` and `kv_aware` policies.
+    cell_topology: Arc<CellTopology>,
 }
 
 impl PolicyRegistry {
@@ -52,9 +59,48 @@ impl PolicyRegistry {
         default_policy_config: PolicyConfig,
         affinity_ttl: Option<Duration>,
     ) -> Self {
+        Self::new_with_config(
+            default_policy_config,
+            affinity_ttl,
+            0,
+            crate::config::DEFAULT_PREFIX_HOME_LOAD_SLACK,
+        )
+    }
+
+    /// Create a policy registry with router-level KV-aware affinity TTL and
+    /// `cache_aware` / `kv_aware` Prefix-Home settings.
+    pub fn new_with_config(
+        default_policy_config: PolicyConfig,
+        affinity_ttl: Option<Duration>,
+        prefix_home_tokens: usize,
+        prefix_home_load_slack: usize,
+    ) -> Self {
+        Self::new_with_topology(
+            default_policy_config,
+            affinity_ttl,
+            prefix_home_tokens,
+            prefix_home_load_slack,
+            Arc::new(CellTopology::default()),
+        )
+    }
+
+    /// Create a policy registry with router-level KV-aware affinity TTL,
+    /// Prefix-Home settings, and soft cell-affinity topology.
+    pub fn new_with_topology(
+        default_policy_config: PolicyConfig,
+        affinity_ttl: Option<Duration>,
+        prefix_home_tokens: usize,
+        prefix_home_load_slack: usize,
+        cell_topology: Arc<CellTopology>,
+    ) -> Self {
         let kv_affinity_table = Arc::new(KvAffinityTable::with_ttl(affinity_ttl));
-        let default_policy =
-            Self::create_policy_from_config(&default_policy_config, &kv_affinity_table);
+        let default_policy = Self::create_policy_from_config(
+            &default_policy_config,
+            &kv_affinity_table,
+            prefix_home_tokens,
+            prefix_home_load_slack,
+            Arc::clone(&cell_topology),
+        );
 
         Self {
             model_policies: Arc::new(RwLock::new(HashMap::new())),
@@ -64,7 +110,22 @@ impl PolicyRegistry {
             decode_policy: Arc::new(RwLock::new(None)),
             kv_affinity_table,
             session_affinity: Arc::new(crate::session_affinity::SessionAffinity::off()),
+            prefix_home_tokens,
+            prefix_home_load_slack,
+            cell_topology,
         }
+    }
+
+    pub fn prefix_home_tokens(&self) -> usize {
+        self.prefix_home_tokens
+    }
+
+    pub fn prefix_home_load_slack(&self) -> usize {
+        self.prefix_home_load_slack
+    }
+
+    pub fn cell_topology(&self) -> Arc<CellTopology> {
+        Arc::clone(&self.cell_topology)
     }
 
     /// Turn on the hard session pin. Each request checks its own model's
@@ -221,9 +282,16 @@ impl PolicyRegistry {
         match policy_type {
             "round_robin" => Arc::new(RoundRobinPolicy::new()),
             "random" => Arc::new(RandomPolicy::new()),
-            "cache_aware" => Arc::new(CacheAwarePolicy::new()),
+            "cache_aware" => Arc::new(
+                CacheAwarePolicy::new()
+                    .with_prefix_home(self.prefix_home_tokens, self.prefix_home_load_slack)
+                    .with_cell_topology(Arc::clone(&self.cell_topology)),
+            ),
             "kv_aware" => Arc::new(
-                KvAwarePolicy::default().with_shared_affinity(Arc::clone(&self.kv_affinity_table)),
+                KvAwarePolicy::default()
+                    .with_shared_affinity(Arc::clone(&self.kv_affinity_table))
+                    .with_prefix_home(self.prefix_home_tokens, self.prefix_home_load_slack)
+                    .with_cell_topology(Arc::clone(&self.cell_topology)),
             ),
             "power_of_two" => Arc::new(PowerOfTwoPolicy::new()),
             "consistent_hash" => Arc::new(ConsistentHashPolicy::new()),
@@ -241,6 +309,9 @@ impl PolicyRegistry {
     fn create_policy_from_config(
         config: &PolicyConfig,
         kv_affinity_table: &Arc<KvAffinityTable>,
+        prefix_home_tokens: usize,
+        prefix_home_load_slack: usize,
+        cell_topology: Arc<CellTopology>,
     ) -> Arc<dyn LoadBalancingPolicy> {
         match config {
             PolicyConfig::RoundRobin => Arc::new(RoundRobinPolicy::new()),
@@ -259,7 +330,11 @@ impl PolicyRegistry {
                     eviction_interval_secs: *eviction_interval_secs,
                     max_tree_size: *max_tree_size,
                 };
-                Arc::new(CacheAwarePolicy::with_config(cache_config))
+                Arc::new(
+                    CacheAwarePolicy::with_config(cache_config)
+                        .with_prefix_home(prefix_home_tokens, prefix_home_load_slack)
+                        .with_cell_topology(cell_topology),
+                )
             }
             PolicyConfig::KvAware {
                 router_temperature,
@@ -278,7 +353,9 @@ impl PolicyRegistry {
                     },
                     ..CostParams::default()
                 })
-                .with_shared_affinity(Arc::clone(kv_affinity_table)),
+                .with_shared_affinity(Arc::clone(kv_affinity_table))
+                .with_prefix_home(prefix_home_tokens, prefix_home_load_slack)
+                .with_cell_topology(cell_topology),
             ),
             PolicyConfig::PowerOfTwo { .. } => Arc::new(PowerOfTwoPolicy::new()),
             PolicyConfig::ConsistentHash { .. } => Arc::new(ConsistentHashPolicy::new()),
@@ -442,5 +519,47 @@ mod tests {
         // Get default directly
         let default = registry.get_default_policy();
         assert_eq!(default.name(), "round_robin");
+    }
+
+    #[test]
+    fn test_prefix_home_config_propagates_to_cache_aware_policies() {
+        let registry = PolicyRegistry::new_with_config(
+            PolicyConfig::CacheAware {
+                cache_threshold: 0.5,
+                balance_abs_threshold: 32,
+                balance_rel_threshold: 1.5,
+                eviction_interval_secs: 0,
+                max_tree_size: 1000,
+            },
+            None,
+            64,
+            2,
+        );
+        assert_eq!(registry.prefix_home_tokens(), 64);
+        assert_eq!(registry.prefix_home_load_slack(), 2);
+
+        let default = registry.get_default_policy();
+        let default_cache = default
+            .as_any()
+            .downcast_ref::<CacheAwarePolicy>()
+            .expect("default policy is CacheAwarePolicy");
+        assert_eq!(default_cache.prefix_home_tokens(), 64);
+        assert_eq!(default_cache.prefix_home_load_slack(), 2);
+
+        let hinted = registry.on_worker_added("step5-pro", Some("cache_aware"));
+        let hinted_cache = hinted
+            .as_any()
+            .downcast_ref::<CacheAwarePolicy>()
+            .expect("hinted policy is CacheAwarePolicy");
+        assert_eq!(hinted_cache.prefix_home_tokens(), 64);
+        assert_eq!(hinted_cache.prefix_home_load_slack(), 2);
+
+        let hinted_kv = registry.on_worker_added("step5-kv", Some("kv_aware"));
+        let kv = hinted_kv
+            .as_any()
+            .downcast_ref::<KvAwarePolicy>()
+            .expect("hinted policy is KvAwarePolicy");
+        assert_eq!(kv.prefix_home_tokens(), 64);
+        assert_eq!(kv.prefix_home_load_slack(), 2);
     }
 }
