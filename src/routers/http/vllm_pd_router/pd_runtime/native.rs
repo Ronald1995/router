@@ -222,10 +222,10 @@ impl PdRuntime {
             prefill_worker,
             decode_worker,
             Admission {
+                selection,
                 attempt,
                 decode_tokens,
                 affinity_key,
-                ..
             },
         ) = match self.admit_discovered_pair(&request, path, headers).await {
             Ok(AdmittedPair {
@@ -261,6 +261,7 @@ impl PdRuntime {
                 attempt.clone(),
                 None,
                 commit.as_ref(),
+                selection.prefill_peer_hint.as_deref(),
             )
             .await
         {
@@ -371,6 +372,7 @@ impl PdRuntime {
                     attempt.clone(),
                     None,
                     commit.as_ref(),
+                    selection.prefill_peer_hint.as_deref(),
                 )
                 .await
             {

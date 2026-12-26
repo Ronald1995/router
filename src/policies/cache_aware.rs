@@ -96,6 +96,7 @@ pub struct CacheAwarePlacement {
 /// Prefix matching prepared before PD admission; selection samples fresh load.
 pub struct PreparedCacheSelection {
     tree: Arc<Tree>,
+    scope_prefix_len: usize,
     candidates: HashMap<String, (Vec<Arc<str>>, f64)>,
 }
 
@@ -107,11 +108,16 @@ pub struct PreparedCacheSelection {
 #[derive(Debug)]
 pub struct CacheAwarePolicy {
     config: CacheAwareConfig,
+    prefix_home_tokens: usize,
+    prefix_home_load_slack: usize,
     trees: Arc<DashMap<String, Arc<Tree>>>, // model_id -> Arc<Tree>
     eviction_handle: Option<thread::JoinHandle<()>>,
 }
 
 impl CacheAwarePolicy {
+    const TOKEN_HEADER_LEN: usize = 6; // "\0ca:i:"
+    const TOKEN_HEX_WIDTH: usize = 8;
+
     pub fn new() -> Self {
         Self::with_config(CacheAwareConfig::default())
     }
@@ -145,9 +151,32 @@ impl CacheAwarePolicy {
 
         Self {
             config,
+            prefix_home_tokens: 0,
+            prefix_home_load_slack: crate::config::DEFAULT_PREFIX_HOME_LOAD_SLACK,
             trees,
             eviction_handle,
         }
+    }
+
+    /// Configure Rendezvous-hash Prefix-Home placement for cold misses.
+    /// Setting `prefix_home_tokens` to `0` disables Prefix-Home and preserves
+    /// least-loaded cold-miss placement.
+    pub fn with_prefix_home(
+        mut self,
+        prefix_home_tokens: usize,
+        prefix_home_load_slack: usize,
+    ) -> Self {
+        self.prefix_home_tokens = prefix_home_tokens;
+        self.prefix_home_load_slack = prefix_home_load_slack;
+        self
+    }
+
+    pub fn prefix_home_tokens(&self) -> usize {
+        self.prefix_home_tokens
+    }
+
+    pub fn prefix_home_load_slack(&self) -> usize {
+        self.prefix_home_load_slack
     }
 
     /// Select by the product of text-prefix affinity and current KV headroom.
@@ -372,7 +401,135 @@ impl CacheAwarePolicy {
             };
             candidates.insert(worker.url().to_owned(), (keys, rate));
         }
-        Some(PreparedCacheSelection { tree, candidates })
+        let scope_prefix_len = scope_prefix.len();
+        Some(PreparedCacheSelection {
+            tree,
+            scope_prefix_len,
+            candidates,
+        })
+    }
+
+    /// Slice the leading `max_tokens` encoded tokens (plus any identity scope
+    /// prefix) from a `cache_routing::token_ids_with_prefix` key.
+    fn token_home_prefix(key: &str, scope_prefix_len: usize, max_tokens: usize) -> &[u8] {
+        if max_tokens == 0 {
+            return &[];
+        }
+        let header_end = scope_prefix_len.saturating_add(Self::TOKEN_HEADER_LEN);
+        if key.len() <= header_end {
+            return &[];
+        }
+        let end = header_end
+            .saturating_add(max_tokens.saturating_mul(Self::TOKEN_HEX_WIDTH))
+            .min(key.len());
+        &key.as_bytes()[..end]
+    }
+
+    /// Slice the leading `max_chars` UTF-8 characters from a legacy text key.
+    fn text_home_prefix(text: &str, max_chars: usize) -> &[u8] {
+        let content = text.strip_prefix("\0ca:t:").unwrap_or(text);
+        if max_chars == 0 || content.is_empty() {
+            return &[];
+        }
+        let byte_end = content
+            .char_indices()
+            .nth(max_chars)
+            .map_or(content.len(), |(idx, _)| idx);
+        &content.as_bytes()[..byte_end]
+    }
+
+    /// Highest Random Weight (Rendezvous) hashing over the healthy candidate
+    /// pool. Order-independent and remaps only ~1/N prefixes on membership change.
+    fn rendezvous_home(
+        workers: &[Arc<dyn Worker>],
+        healthy: &[usize],
+        prefix_key: &[u8],
+    ) -> Option<usize> {
+        use sha2::{Digest, Sha256};
+
+        let mut best_pos: Option<usize> = None;
+        let mut best_score = [0u8; 32];
+        for (pos, &worker_idx) in healthy.iter().enumerate() {
+            let mut hasher = Sha256::new();
+            hasher.update(prefix_key);
+            hasher.update([0u8]);
+            hasher.update(workers[worker_idx].url().as_bytes());
+            let score: [u8; 32] = hasher.finalize().into();
+            let is_better = match best_pos {
+                None => true,
+                Some(current) => {
+                    score > best_score
+                        || (score == best_score
+                            && workers[worker_idx].url() < workers[healthy[current]].url())
+                }
+            };
+            if is_better {
+                best_score = score;
+                best_pos = Some(pos);
+            }
+        }
+        best_pos
+    }
+
+    fn prefix_home_owner(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        healthy: &[usize],
+        matches: &[&(Vec<Arc<str>>, f64)],
+        scope_prefix_len: usize,
+    ) -> Option<usize> {
+        if self.prefix_home_tokens == 0 || healthy.is_empty() {
+            return None;
+        }
+        let first_key = matches.first()?.0.first()?;
+        let prefix = Self::token_home_prefix(first_key, scope_prefix_len, self.prefix_home_tokens);
+        if prefix.is_empty() {
+            return None;
+        }
+        Self::rendezvous_home(workers, healthy, prefix)
+    }
+
+    fn pick_best_rate_owner(
+        workers: &[Arc<dyn Worker>],
+        healthy: &[usize],
+        matches: &[&(Vec<Arc<str>>, f64)],
+        best_rate: f64,
+        selected_pos: usize,
+    ) -> Option<usize> {
+        if matches[selected_pos].1 == best_rate {
+            return None;
+        }
+        (0..healthy.len())
+            .filter(|&i| i != selected_pos && matches[i].1 == best_rate)
+            .min_by(|&a, &b| {
+                workers[healthy[a]]
+                    .load()
+                    .cmp(&workers[healthy[b]].load())
+                    .then_with(|| workers[healthy[a]].url().cmp(workers[healthy[b]].url()))
+            })
+    }
+
+    fn select_text_prefix_home(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        healthy: &[usize],
+        text: &str,
+    ) -> Option<usize> {
+        if self.prefix_home_tokens == 0 || healthy.is_empty() {
+            return None;
+        }
+        let prefix = Self::text_home_prefix(text, self.prefix_home_tokens.saturating_mul(4));
+        if prefix.is_empty() {
+            return None;
+        }
+        let home_pos = Self::rendezvous_home(workers, healthy, prefix)?;
+        let (min_load, _) = self.load_range(workers, healthy);
+        let home_idx = healthy[home_pos];
+        if workers[home_idx].load() <= min_load.saturating_add(self.prefix_home_load_slack) {
+            Some(home_idx)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn select_prepared(
@@ -382,6 +539,20 @@ impl CacheAwarePolicy {
         stage: &'static str,
         probe: bool,
     ) -> Option<usize> {
+        self.select_prepared_with_hint(workers, prepared, stage, probe)
+            .map(|(index, _)| index)
+    }
+
+    /// Select a worker from prepared prefix matches and optionally return a
+    /// peer-L1 hint URL when load shedding overrides a warm cache owner or
+    /// Prefix-Home owner.
+    pub(crate) fn select_prepared_with_hint(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        prepared: Option<&PreparedCacheSelection>,
+        stage: &'static str,
+        probe: bool,
+    ) -> Option<(usize, Option<String>)> {
         let healthy = get_healthy_worker_indices(workers);
         let (min_load, max_load) = self.load_range(workers, &healthy);
         let imbalanced = self.is_imbalanced(min_load, max_load);
@@ -403,44 +574,74 @@ impl CacheAwarePolicy {
             }
             let index = Self::least_loaded(workers, &healthy)?;
             Self::record_selection(workers, index);
-            return Some(index);
+            return Some((index, None));
         };
         let best_rate = matches
             .iter()
             .map(|(_, rate)| *rate)
             .fold(0.0_f64, f64::max);
-        let use_prefix = !imbalanced && best_rate > self.config.cache_threshold as f64;
-        let position = Self::pick_least_loaded(
-            (0..healthy.len())
-                .filter(|&i| !use_prefix || matches[i].1 == best_rate)
-                .map(|i| (i, workers[healthy[i]].load())),
-        )?;
+        let has_cache_hit = best_rate > self.config.cache_threshold as f64;
+        let use_prefix = !imbalanced && has_cache_hit;
+
+        let (position, peer_hint, outcome) = if imbalanced {
+            let position = Self::pick_least_loaded(
+                (0..healthy.len()).map(|i| (i, workers[healthy[i]].load())),
+            )?;
+            let peer_hint = if has_cache_hit {
+                Self::pick_best_rate_owner(workers, &healthy, &matches, best_rate, position)
+                    .map(|owner_pos| workers[healthy[owner_pos]].url().to_owned())
+            } else {
+                self.prefix_home_owner(workers, &healthy, &matches, prepared.scope_prefix_len)
+                    .filter(|&home_pos| home_pos != position)
+                    .map(|home_pos| workers[healthy[home_pos]].url().to_owned())
+            };
+            (position, peer_hint, "load_imbalance")
+        } else if use_prefix {
+            let position = Self::pick_least_loaded(
+                (0..healthy.len())
+                    .filter(|&i| matches[i].1 == best_rate)
+                    .map(|i| (i, workers[healthy[i]].load())),
+            )?;
+            (position, None, "prefix_hit")
+        } else if let Some(home_pos) =
+            self.prefix_home_owner(workers, &healthy, &matches, prepared.scope_prefix_len)
+        {
+            let home_load = workers[healthy[home_pos]].load();
+            if home_load <= min_load.saturating_add(self.prefix_home_load_slack) {
+                (home_pos, None, "prefix_home")
+            } else {
+                let position = Self::pick_least_loaded(
+                    (0..healthy.len()).map(|i| (i, workers[healthy[i]].load())),
+                )?;
+                let peer_hint = (position != home_pos)
+                    .then(|| workers[healthy[home_pos]].url().to_owned());
+                (position, peer_hint, "prefix_home_overload")
+            }
+        } else {
+            let position = Self::pick_least_loaded(
+                (0..healthy.len()).map(|i| (i, workers[healthy[i]].load())),
+            )?;
+            (position, None, "prefix_miss")
+        };
+
         let index = healthy[position];
         for key in &matches[position].0 {
             prepared.tree.insert(key, workers[index].url());
         }
         if !probe {
-            RouterMetrics::record_prefix_routing_decision(
-                "cache_aware",
-                stage,
-                if imbalanced {
-                    "load_imbalance"
-                } else if use_prefix {
-                    "prefix_hit"
-                } else {
-                    "prefix_miss"
-                },
-            );
+            RouterMetrics::record_prefix_routing_decision("cache_aware", stage, outcome);
         }
         debug!(
             stage,
             selected = workers[index].url(),
             match_rate = matches[position].1,
             batch_prompts = matches[position].0.len(),
+            outcome,
+            peer_hint = peer_hint.as_deref(),
             "Cache prefix decision"
         );
         Self::record_selection(workers, index);
-        Some(index)
+        Some((index, peer_hint))
     }
 
     fn select_worker_min_load(
@@ -535,6 +736,9 @@ impl CacheAwarePolicy {
         text: &str,
     ) -> Option<(usize, bool)> {
         let Some(result) = affinity else {
+            if let Some(idx) = self.select_text_prefix_home(workers, healthy, text) {
+                return Some((idx, false));
+            }
             let idx = *healthy.get(rand::rng().random_range(0..healthy.len()))?;
             return Some((idx, false));
         };
@@ -550,6 +754,9 @@ impl CacheAwarePolicy {
             }
             return Self::least_loaded(workers, &get_healthy_worker_indices(workers))
                 .map(|idx| (idx, true));
+        }
+        if let Some(idx) = self.select_text_prefix_home(workers, healthy, text) {
+            return Some((idx, false));
         }
         Self::least_loaded(workers, healthy).map(|idx| (idx, false))
     }
@@ -1674,5 +1881,289 @@ mod tests {
                 .target_id,
             "rank-0"
         );
+    }
+
+    #[test]
+    fn prefix_home_pins_cold_misses_deterministically_by_leading_tokens() {
+        let (policy, workers) = cache_fixture(
+            4,
+            CacheAwareConfig {
+                cache_threshold: 0.9,
+                balance_abs_threshold: 32,
+                balance_rel_threshold: 4.0,
+                ..Default::default()
+            },
+        );
+        let policy = policy.with_prefix_home(4, 4);
+
+        let prompt_a = [101u32, 202, 303, 404, 1, 2, 3, 4, 5, 6];
+        let prompt_b = [101u32, 202, 303, 404, 9, 8, 7, 6, 5, 4];
+
+        let prepared_a = policy
+            .prepare_selection(
+                &workers,
+                KvRequestTokens::Shared(Some(&prompt_a)),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let (home_a, hint_a) = policy
+            .select_prepared_with_hint(&workers, Some(&prepared_a), "prefill", false)
+            .unwrap();
+        assert!(hint_a.is_none());
+
+        // Even when the home worker has 1 extra in-flight request (within slack=4),
+        // a cold-miss prompt sharing the first 4 tokens pins to the same home.
+        workers[home_a].increment_load();
+        let prepared_b = policy
+            .prepare_selection(
+                &workers,
+                KvRequestTokens::Shared(Some(&prompt_b)),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let (home_b, hint_b) = policy
+            .select_prepared_with_hint(&workers, Some(&prepared_b), "prefill", false)
+            .unwrap();
+        assert_eq!(home_b, home_a);
+        assert!(hint_b.is_none());
+    }
+
+    #[test]
+    fn prefix_home_overload_sheds_to_least_loaded_and_emits_peer_hint() {
+        let (policy, workers) = cache_fixture(
+            3,
+            CacheAwareConfig {
+                cache_threshold: 0.9,
+                balance_abs_threshold: 32,
+                balance_rel_threshold: 4.0,
+                ..Default::default()
+            },
+        );
+        let policy = policy.with_prefix_home(4, 2);
+
+        let prompt = [11u32, 22, 33, 44, 55, 66, 77, 88];
+        let prepared = policy
+            .prepare_selection(
+                &workers,
+                KvRequestTokens::Shared(Some(&prompt)),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let (home, _) = policy
+            .select_prepared_with_hint(&workers, Some(&prepared), "prefill", true)
+            .unwrap();
+
+        // Push home load above min_load + slack (3 > 0 + 2), while keeping
+        // pool balanced (3 - 0 <= 32).
+        for _ in 0..3 {
+            workers[home].increment_load();
+        }
+        let other_a = (home + 1) % workers.len();
+        let other_b = (home + 2) % workers.len();
+        workers[other_a].increment_load(); // other_b is uniquely least-loaded (0)
+
+        let prepared_shed = policy
+            .prepare_selection(
+                &workers,
+                KvRequestTokens::Shared(Some(&[11u32, 22, 33, 44, 999, 998, 997, 996])),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let (picked, peer_hint) = policy
+            .select_prepared_with_hint(&workers, Some(&prepared_shed), "prefill", false)
+            .unwrap();
+        assert_eq!(picked, other_b);
+        assert_eq!(peer_hint.as_deref(), Some(workers[home].url()));
+    }
+
+    #[test]
+    fn load_imbalance_sheds_from_cached_owner_and_emits_peer_hint() {
+        let (policy, workers) = cache_fixture(
+            2,
+            CacheAwareConfig {
+                cache_threshold: 0.5,
+                balance_abs_threshold: 4,
+                balance_rel_threshold: 1.5,
+                ..Default::default()
+            },
+        );
+        let prompt = [7u32, 8, 9, 10, 11, 12];
+        // Warm worker 0 by giving worker 1 higher load on the initial cold miss.
+        workers[1].increment_load();
+        let warm = policy
+            .prepare_selection(
+                &workers,
+                KvRequestTokens::Shared(Some(&prompt)),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let (owner, hint) = policy
+            .select_prepared_with_hint(&workers, Some(&warm), "prefill", false)
+            .unwrap();
+        assert_eq!(owner, 0);
+        assert!(hint.is_none());
+
+        // Now overload worker 0 beyond imbalance thresholds so worker 1 takes over.
+        workers[1].decrement_load();
+        for _ in 0..10 {
+            workers[0].increment_load();
+        }
+        let hot = policy
+            .prepare_selection(
+                &workers,
+                KvRequestTokens::Shared(Some(&prompt)),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let (picked, peer_hint) = policy
+            .select_prepared_with_hint(&workers, Some(&hot), "prefill", false)
+            .unwrap();
+        assert_eq!(picked, 1);
+        assert_eq!(peer_hint.as_deref(), Some(workers[0].url()));
+    }
+
+    #[test]
+    fn prefix_home_disabled_by_default_uses_least_loaded_without_hint() {
+        let (policy, workers) = cache_fixture(
+            3,
+            CacheAwareConfig {
+                cache_threshold: 0.9,
+                balance_abs_threshold: 32,
+                balance_rel_threshold: 4.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(policy.prefix_home_tokens(), 0);
+        workers[0].increment_load();
+        workers[1].increment_load();
+        // Worker 2 is uniquely least-loaded.
+        let prompt = [50u32, 60, 70, 80];
+        let prepared = policy
+            .prepare_selection(
+                &workers,
+                KvRequestTokens::Shared(Some(&prompt)),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let (picked, peer_hint) = policy
+            .select_prepared_with_hint(&workers, Some(&prepared), "prefill", false)
+            .unwrap();
+        assert_eq!(picked, 2);
+        assert!(peer_hint.is_none());
+    }
+
+    #[test]
+    fn prefix_home_rendezvous_preserves_other_homes_on_worker_removal() {
+        let (policy, workers) = cache_fixture(
+            4,
+            CacheAwareConfig {
+                cache_threshold: 0.9,
+                balance_abs_threshold: 32,
+                balance_rel_threshold: 4.0,
+                ..Default::default()
+            },
+        );
+        let policy = policy.with_prefix_home(4, 4);
+
+        let prompts: Vec<[u32; 4]> = (0..32u32).map(|i| [i, i + 100, i + 200, i + 300]).collect();
+        let before: Vec<String> = prompts
+            .iter()
+            .map(|prompt| {
+                let prepared = policy
+                    .prepare_selection(
+                        &workers,
+                        KvRequestTokens::Shared(Some(prompt)),
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                let (idx, _) = policy
+                    .select_prepared_with_hint(&workers, Some(&prepared), "prefill", true)
+                    .unwrap();
+                workers[idx].url().to_owned()
+            })
+            .collect();
+
+        // Mark worker 0 unhealthy on a fresh policy (empty radix tree so every
+        // lookup exercises Prefix-Home HRW rather than a tree hit); every
+        // prefix previously owned by w1..w3 must keep its exact home URL.
+        let removed_url = workers[0].url().to_owned();
+        workers[0].set_healthy(false);
+        let fresh_policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            cache_threshold: 0.9,
+            balance_abs_threshold: 32,
+            balance_rel_threshold: 4.0,
+            eviction_interval_secs: 0,
+            ..Default::default()
+        })
+        .with_prefix_home(4, 4);
+        fresh_policy.init_workers(&workers);
+        for (prompt, old_home) in prompts.iter().zip(before.iter()) {
+            let prepared = fresh_policy
+                .prepare_selection(
+                    &workers,
+                    KvRequestTokens::Shared(Some(prompt)),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            let (idx, _) = fresh_policy
+                .select_prepared_with_hint(&workers, Some(&prepared), "prefill", true)
+                .unwrap();
+            let new_home = workers[idx].url();
+            assert_ne!(new_home, removed_url);
+            if old_home != &removed_url {
+                assert_eq!(new_home, old_home.as_str());
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_home_legacy_text_path_pins_and_respects_load_slack() {
+        let (policy, workers) = cache_fixture(
+            3,
+            CacheAwareConfig {
+                cache_threshold: 0.9,
+                balance_abs_threshold: 32,
+                balance_rel_threshold: 4.0,
+                ..Default::default()
+            },
+        );
+        let policy = policy.with_prefix_home(4, 1);
+
+        let home = policy
+            .select_worker(&workers, Some("shared system prefix alpha"))
+            .unwrap();
+        // Within slack (1 <= 0 + 1), a different suffix still pins to home.
+        workers[home].increment_load();
+        assert_eq!(
+            policy
+                .select_worker(&workers, Some("shared system prefix beta"))
+                .unwrap(),
+            home
+        );
+
+        // Above slack (2 > 0 + 1), sheds away from home to least-loaded.
+        workers[home].increment_load();
+        let shed = policy
+            .select_worker(&workers, Some("shared system prefix gamma"))
+            .unwrap();
+        assert_ne!(shed, home);
     }
 }

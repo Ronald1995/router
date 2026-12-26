@@ -17,6 +17,19 @@ pub(super) fn select_stage(
     policy: &dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
 ) -> Option<ObservedStageDecision> {
+    select_stage_with_hint(loads, stage, workers, endpoints, indices, policy, context)
+        .map(|(decision, receipt, _)| (decision, receipt))
+}
+
+pub(super) fn select_stage_with_hint(
+    loads: &impl PdReadLoad,
+    stage: Stage,
+    workers: &[Arc<dyn Worker>],
+    endpoints: &[PdEndpoint],
+    indices: &[usize],
+    policy: &dyn LoadBalancingPolicy,
+    context: &PdRequestContext<'_>,
+) -> Option<(StageDecision, Option<KvDecisionReceipt>, Option<String>)> {
     let policy_input = context.legacy_policy_input;
     let kv_aware = kv_aware_ops(policy).is_some();
     let decision_started = (kv_aware && !context.probe).then(std::time::Instant::now);
@@ -128,6 +141,7 @@ pub(super) fn select_stage(
                             started,
                         )
                     }),
+                    None,
                 ));
             }
             // pick_prefill refused the candidates (non-finite or misaligned
@@ -140,7 +154,9 @@ pub(super) fn select_stage(
         }
     }
     let mut decode_prices_used = false;
-    let (picked, affinity_outcome, affinity_binding) = if stage == Stage::Decode && kv_aware {
+    let (picked, affinity_outcome, affinity_binding, peer_hint) = if stage == Stage::Decode
+        && kv_aware
+    {
         // Decode never queries placement or applies the P temperature:
         // deterministic minimum occupancy with rotating equal-load ties, and
         // the optional decode session binding on top.
@@ -174,6 +190,7 @@ pub(super) fn select_stage(
             pick.index,
             context.affinity_key.is_some().then_some(pick.outcome),
             pick.binding,
+            None,
         )
     } else if stage == Stage::Prefill && kv_aware {
         // Unknown token work or refused costs use projected occupancy,
@@ -186,7 +203,7 @@ pub(super) fn select_stage(
             .enumerate()
             .min_by_key(|(_, worker)| worker.load())
             .map(|(index, _)| index)?;
-        (picked, None, None)
+        (picked, None, None, None)
     } else if let Some(cache) = policy
         .as_any()
         .downcast_ref::<crate::policies::CacheAwarePolicy>()
@@ -196,21 +213,19 @@ pub(super) fn select_stage(
         } else {
             context.decode_cache
         };
-        let picked = cache.select_prepared(
-            &projected,
-            prepared,
-            if stage == Stage::Prefill {
-                "prefill"
-            } else {
-                "decode"
-            },
-            context.probe,
-        )?;
-        (picked, None, None)
+        let (picked, peer_hint) = if stage == Stage::Prefill {
+            cache.select_prepared_with_hint(&projected, prepared, "prefill", context.probe)?
+        } else {
+            (
+                cache.select_prepared(&projected, prepared, "decode", context.probe)?,
+                None,
+            )
+        };
+        (picked, None, None, peer_hint)
     } else {
         let picked =
             policy.select_worker_with_headers(&projected, policy_input, context.headers)?;
-        (picked, None, None)
+        (picked, None, None, None)
     };
     let decision_outcome = if affinity_outcome == Some("sticky_hit") {
         "sticky_hit"
@@ -330,5 +345,6 @@ pub(super) fn select_stage(
                 started,
             )
         }),
+        peer_hint,
     ))
 }

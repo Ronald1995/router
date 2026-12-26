@@ -31,6 +31,7 @@ impl PdRuntime {
         attempt: PdAttempt,
         program_prefill: Option<ProgramPrefill>,
         commit: Option<&DecodeCommitInput>,
+        peer_hint: Option<&str>,
     ) -> Result<Response, PdRequestError> {
         if program_prefill.is_none() {
             let bypass_request = (&request, path, headers);
@@ -52,6 +53,7 @@ impl PdRuntime {
                 attempt.clone(),
                 program_prefill,
                 commit,
+                peer_hint,
                 &mut metrics,
                 &mut profiling,
             )
@@ -119,6 +121,7 @@ impl PdRuntime {
         attempt: PdAttempt,
         program_prefill: Option<ProgramPrefill>,
         commit: Option<&DecodeCommitInput>,
+        peer_hint: Option<&str>,
         request_metrics: &mut RequestMetrics<'_>,
         profiling: &mut RequestProfiling,
     ) -> Result<Response, PdDispatchError> {
@@ -174,6 +177,12 @@ impl PdRuntime {
             (original_request, None)
         };
 
+        let effective_peer_hint = self
+            .enable_peer_l1_hint
+            .then_some(peer_hint)
+            .flatten()
+            .filter(|hint| !hint.is_empty() && *hint != prefill_worker.url());
+
         // A deferred commitment owns the decode target, so it must stay on the
         // sequential path: the concurrent plan is built from the provisional
         // handle before any commit, and would dispatch an uncharged decode.
@@ -195,6 +204,7 @@ impl PdRuntime {
                             prefill_worker,
                             decode_worker,
                             request_id,
+                            peer_hint: effective_peer_hint.map(str::to_owned),
                         },
                         path,
                         headers,
@@ -292,6 +302,11 @@ impl PdRuntime {
                 )
                 .header("X-Request-Id", &request_id);
             let builder = dp_utils::add_dp_rank_header(builder, prefill_dp_rank);
+            let builder = if let Some(hint) = effective_peer_hint {
+                builder.header(PEER_L1_HINT_HEADER, hint)
+            } else {
+                builder
+            };
             dispatch.in_scope(|| {
                 otel_http::prepare_client_request(
                     builder.json(&prefill_request),
@@ -551,7 +566,13 @@ impl PdRuntime {
             prefill_worker,
             decode_worker,
             request_id,
+            peer_hint,
         } = dispatch;
+        let prefill_peer_hint = self
+            .enable_peer_l1_hint
+            .then_some(peer_hint.as_deref())
+            .flatten()
+            .filter(|hint| !hint.is_empty() && *hint != prefill_worker.url());
         let prefill_base_url = prefill_worker.base_url().to_string();
         let prefill_dp_rank = prefill_worker.dp_rank();
         let decode_base_url = decode_worker.base_url().to_string();
@@ -573,6 +594,15 @@ impl PdRuntime {
                         .header("X-Request-Id", request_id.as_str()),
                     rank,
                 );
+                let builder = if stage == KvDecisionStage::Prefill {
+                    if let Some(hint) = prefill_peer_hint {
+                        builder.header(PEER_L1_HINT_HEADER, hint)
+                    } else {
+                        builder
+                    }
+                } else {
+                    builder
+                };
                 let dispatch = attempt.dispatch_span(stage);
                 let prepared = dispatch.in_scope(|| {
                     otel_http::prepare_client_request(

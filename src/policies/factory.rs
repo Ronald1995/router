@@ -23,6 +23,22 @@ impl PolicyFactory {
         config: &PolicyConfig,
         kv_affinity_table: Option<&Arc<KvAffinityTable>>,
     ) -> Arc<dyn LoadBalancingPolicy> {
+        Self::create_from_config_with_prefix_home(
+            config,
+            kv_affinity_table,
+            0,
+            crate::config::DEFAULT_PREFIX_HOME_LOAD_SLACK,
+        )
+    }
+
+    /// Create a policy from configuration, wiring router-level Prefix-Home
+    /// settings into `CacheAwarePolicy` instances.
+    pub fn create_from_config_with_prefix_home(
+        config: &PolicyConfig,
+        kv_affinity_table: Option<&Arc<KvAffinityTable>>,
+        prefix_home_tokens: usize,
+        prefix_home_load_slack: usize,
+    ) -> Arc<dyn LoadBalancingPolicy> {
         match config {
             PolicyConfig::Random => Arc::new(RandomPolicy::new()),
             PolicyConfig::RoundRobin => Arc::new(RoundRobinPolicy::new()),
@@ -41,7 +57,10 @@ impl PolicyFactory {
                     eviction_interval_secs: *eviction_interval_secs,
                     max_tree_size: *max_tree_size,
                 };
-                Arc::new(CacheAwarePolicy::with_config(config))
+                Arc::new(
+                    CacheAwarePolicy::with_config(config)
+                        .with_prefix_home(prefix_home_tokens, prefix_home_load_slack),
+                )
             }
             PolicyConfig::KvAware {
                 router_temperature,
@@ -208,5 +227,23 @@ mod tests {
         assert!(PolicyFactory::create_by_name("rendezvous_hash").is_some());
         assert!(PolicyFactory::create_by_name("RendezvousHash").is_some());
         assert!(PolicyFactory::create_by_name("unknown").is_none());
+    }
+
+    #[test]
+    fn test_create_from_config_with_prefix_home() {
+        let config = PolicyConfig::CacheAware {
+            cache_threshold: 0.5,
+            balance_abs_threshold: 32,
+            balance_rel_threshold: 1.5,
+            eviction_interval_secs: 0,
+            max_tree_size: 1000,
+        };
+        let policy = PolicyFactory::create_from_config_with_prefix_home(&config, None, 64, 2);
+        let cache = policy
+            .as_any()
+            .downcast_ref::<CacheAwarePolicy>()
+            .expect("factory builds a CacheAwarePolicy");
+        assert_eq!(cache.prefix_home_tokens(), 64);
+        assert_eq!(cache.prefix_home_load_slack(), 2);
     }
 }

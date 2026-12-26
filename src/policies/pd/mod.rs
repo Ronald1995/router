@@ -13,7 +13,7 @@ pub(crate) use types::{
 };
 pub use types::{PdEndpoint, PdPrefillInput, PdRequestContext, PdSelection, StageDecision};
 
-use self::stage::select_stage;
+use self::stage::{select_stage, select_stage_with_hint};
 use self::worker::with_sampled_load;
 use crate::core::Worker;
 use crate::kv_decision::{KvDecisionStage, KvDecisionTrace};
@@ -118,7 +118,7 @@ pub(crate) fn select_pair(
     if prefill_indices.is_empty() || decode_indices.is_empty() {
         return None;
     }
-    let (prefill, prefill_receipt) = select_stage(
+    let (prefill, prefill_receipt, prefill_peer_hint) = select_stage_with_hint(
         loads,
         Stage::Prefill,
         prefill_workers,
@@ -163,6 +163,7 @@ pub(crate) fn select_pair(
         decode,
         prefill_trace: prefill_receipt.map(KvDecisionTrace::new),
         decode_trace: decode_receipt.map(KvDecisionTrace::new),
+        prefill_peer_hint,
     })
 }
 
@@ -324,5 +325,125 @@ mod tests {
         live.push(d1);
         retain_commit_candidates(&mut live, None, Some(&pin));
         assert!(live.is_empty());
+    }
+
+    #[test]
+    fn select_pair_propagates_prefill_peer_hint_on_prefix_home_overload() {
+        use crate::policies::{CacheAwareConfig, CacheAwarePolicy, KvRequestTokens};
+        use std::collections::HashMap;
+
+        struct MapLoads {
+            loads: HashMap<PdEndpoint, usize>,
+        }
+
+        impl PdReadLoad for MapLoads {
+            fn active_endpoints(&self) -> impl Iterator<Item = (Stage, &PdEndpoint)> {
+                std::iter::empty()
+            }
+
+            fn sample(&self, _stage: Stage, endpoint: &PdEndpoint) -> StageLoad {
+                StageLoad {
+                    requests: self.loads.get(endpoint).copied().unwrap_or(0),
+                    tokens: None,
+                }
+            }
+        }
+
+        let prefill = [
+            worker("http://p0:8000"),
+            worker("http://p1:8000"),
+            worker("http://p2:8000"),
+        ];
+        let decode = [worker("http://d0:8001")];
+        let prefill_policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            cache_threshold: 0.9,
+            balance_abs_threshold: 32,
+            balance_rel_threshold: 4.0,
+            eviction_interval_secs: 0,
+            max_tree_size: 1000,
+        })
+        .with_prefix_home(4, 1);
+        let decode_policy = LeastLoadPolicy::new();
+
+        let prompt = [10u32, 20, 30, 40, 50, 60];
+        let prepared = prefill_policy
+            .prepare_selection(
+                &prefill,
+                KvRequestTokens::Shared(Some(&prompt)),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let empty_loads = MapLoads {
+            loads: HashMap::new(),
+        };
+        let context = PdRequestContext {
+            worker_pairs: None,
+            prefill_inputs: None,
+            model_id: None,
+            legacy_policy_input: None,
+            prefill_cache: Some(&prepared),
+            decode_cache: None,
+            headers: None,
+            affinity_key: None,
+            lora_name: None,
+            cache_salt: None,
+            prefill_pricing: None,
+            decode_pricing: None,
+            route: "/v1/completions",
+            probe: true,
+        };
+        let initial = select_pair(
+            &empty_loads,
+            &prefill,
+            &decode,
+            &prefill_policy,
+            &decode_policy,
+            &context,
+            true,
+        )
+        .unwrap();
+        let home_idx = initial.prefill.worker_index;
+        assert!(initial.prefill_peer_hint.is_none());
+
+        // Overload home above slack (3 > 0 + 1) while another prefill is idle.
+        let mut overloaded = HashMap::new();
+        overloaded.insert(PdEndpoint::for_worker(prefill[home_idx].as_ref()), 3);
+        let other = (home_idx + 1) % prefill.len();
+        let idle = (home_idx + 2) % prefill.len();
+        overloaded.insert(PdEndpoint::for_worker(prefill[other].as_ref()), 1);
+        let loads = MapLoads { loads: overloaded };
+
+        let prompt_shed = [10u32, 20, 30, 40, 99, 100];
+        let prepared_shed = prefill_policy
+            .prepare_selection(
+                &prefill,
+                KvRequestTokens::Shared(Some(&prompt_shed)),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let context_shed = PdRequestContext {
+            prefill_cache: Some(&prepared_shed),
+            probe: false,
+            ..context
+        };
+        let shed = select_pair(
+            &loads,
+            &prefill,
+            &decode,
+            &prefill_policy,
+            &decode_policy,
+            &context_shed,
+            true,
+        )
+        .unwrap();
+        assert_eq!(shed.prefill.worker_index, idle);
+        assert_eq!(
+            shed.prefill_peer_hint.as_deref(),
+            Some(prefill[home_idx].url())
+        );
     }
 }

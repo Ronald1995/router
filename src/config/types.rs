@@ -128,6 +128,19 @@ pub struct RouterConfig {
     /// This heuristic is separate from worker-reported KV events and session affinity.
     #[serde(default)]
     pub kv_aware_completion_history: bool,
+    /// Number of leading prompt tokens used for Rendezvous-hash Prefix-Home
+    /// cold-miss placement in `cache_aware`. `0` disables Prefix-Home and keeps
+    /// least-loaded cold-miss placement.
+    #[serde(default)]
+    pub prefix_home_tokens: usize,
+    /// Maximum extra in-flight requests above pool minimum load before a
+    /// Prefix-Home owner sheds cold-miss traffic to the least-loaded worker.
+    #[serde(default = "default_prefix_home_load_slack")]
+    pub prefix_home_load_slack: usize,
+    /// Emit `X-Peer-L1-Hint` on PD prefill HTTP requests when load shedding
+    /// routes a request away from its warm cache or Prefix-Home owner.
+    #[serde(default)]
+    pub enable_peer_l1_hint: bool,
     /// Hard pin in front of a stateless `--policy`. Off leaves current launch lines unchanged.
     #[serde(default)]
     pub session_affinity: SessionAffinityMode,
@@ -167,6 +180,12 @@ fn default_profile_timeout_secs() -> u64 {
 }
 
 pub const DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS: u64 = 1000;
+
+pub const DEFAULT_PREFIX_HOME_LOAD_SLACK: usize = 4;
+
+fn default_prefix_home_load_slack() -> usize {
+    DEFAULT_PREFIX_HOME_LOAD_SLACK
+}
 
 fn default_prefix_preparation_timeout_ms() -> u64 {
     DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS
@@ -1505,6 +1524,9 @@ impl Default for RouterConfig {
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
             kv_aware_completion_history: false,
+            prefix_home_tokens: 0,
+            prefix_home_load_slack: DEFAULT_PREFIX_HOME_LOAD_SLACK,
+            enable_peer_l1_hint: false,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
@@ -1722,6 +1744,39 @@ mod tests {
             serde_json::to_value(enabled).unwrap()["kv_aware_completion_history"],
             true
         );
+    }
+
+    #[test]
+    fn test_prefix_home_and_peer_l1_hint_serde_defaults() {
+        let defaults = RouterConfig::default();
+        assert_eq!(defaults.prefix_home_tokens, 0);
+        assert_eq!(
+            defaults.prefix_home_load_slack,
+            DEFAULT_PREFIX_HOME_LOAD_SLACK
+        );
+        assert!(!defaults.enable_peer_l1_hint);
+
+        let mut value = serde_json::to_value(&defaults).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("prefix_home_tokens");
+        obj.remove("prefix_home_load_slack");
+        obj.remove("enable_peer_l1_hint");
+
+        let omitted: RouterConfig = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(omitted.prefix_home_tokens, 0);
+        assert_eq!(
+            omitted.prefix_home_load_slack,
+            DEFAULT_PREFIX_HOME_LOAD_SLACK
+        );
+        assert!(!omitted.enable_peer_l1_hint);
+
+        value["prefix_home_tokens"] = serde_json::json!(64);
+        value["prefix_home_load_slack"] = serde_json::json!(2);
+        value["enable_peer_l1_hint"] = serde_json::json!(true);
+        let configured: RouterConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(configured.prefix_home_tokens, 64);
+        assert_eq!(configured.prefix_home_load_slack, 2);
+        assert!(configured.enable_peer_l1_hint);
     }
 
     #[test]
@@ -2489,6 +2544,9 @@ mod tests {
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
             kv_aware_completion_history: false,
+            prefix_home_tokens: 0,
+            prefix_home_load_slack: DEFAULT_PREFIX_HOME_LOAD_SLACK,
+            enable_peer_l1_hint: false,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
@@ -2570,6 +2628,9 @@ mod tests {
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
             kv_aware_completion_history: false,
+            prefix_home_tokens: 0,
+            prefix_home_load_slack: DEFAULT_PREFIX_HOME_LOAD_SLACK,
+            enable_peer_l1_hint: false,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
@@ -2648,6 +2709,9 @@ mod tests {
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
             kv_aware_completion_history: false,
+            prefix_home_tokens: 0,
+            prefix_home_load_slack: DEFAULT_PREFIX_HOME_LOAD_SLACK,
+            enable_peer_l1_hint: false,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,

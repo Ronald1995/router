@@ -90,6 +90,12 @@ class Router:
             affinity (1-31536000). None disables affinity. Default: None
         kv_aware_completion_history: Use bounded prefix history to break eligible
             Regular kv_aware ties. Default: False
+        prefix_home_tokens: Number of leading prompt tokens used for Rendezvous-hash
+            Prefix-Home cold-miss placement in cache_aware (0 disables). Default: 0
+        prefix_home_load_slack: Maximum extra in-flight requests above pool minimum
+            load before a Prefix-Home owner sheds traffic to least-loaded. Default: 4
+        enable_peer_l1_hint: Emit X-Peer-L1-Hint on PD prefill HTTP requests when
+            load shedding overrides a warm cache or Prefix-Home owner. Default: False
         session_affinity: 'off' or 'hard'. 'hard' pins a session to the worker that
             served it, in front of a stateless policy. Default: 'off'
         session_affinity_ttl_secs: Idle seconds before a hard session pin is

@@ -91,11 +91,13 @@ impl AppContext {
                 .map(|m| m.worker_metric_label)
                 .unwrap_or_default(),
         ));
-        let policy_registry = PolicyRegistry::new_with_affinity_ttl(
+        let policy_registry = PolicyRegistry::new_with_config(
             router_config.policy.clone(),
             router_config
                 .kv_aware_session_affinity_ttl_secs
                 .map(std::time::Duration::from_secs),
+            router_config.prefix_home_tokens,
+            router_config.prefix_home_load_slack,
         );
         let policy_registry = Arc::new(match router_config.session_affinity {
             crate::config::SessionAffinityMode::Hard if router_config.mode.is_pd_mode() => {

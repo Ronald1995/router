@@ -87,13 +87,19 @@ impl RouterFactory {
         // Build both policies against the registry-owned affinity table so the
         // router-level kv_aware session-affinity TTL applies to the PD path too.
         let kv_affinity_table = ctx.policy_registry.kv_affinity_table();
-        let prefill_policy = PolicyFactory::create_from_config(
+        let prefix_home_tokens = ctx.policy_registry.prefix_home_tokens();
+        let prefix_home_load_slack = ctx.policy_registry.prefix_home_load_slack();
+        let prefill_policy = PolicyFactory::create_from_config_with_prefix_home(
             prefill_policy_config.unwrap_or(main_policy_config),
             Some(&kv_affinity_table),
+            prefix_home_tokens,
+            prefix_home_load_slack,
         );
-        let decode_policy = PolicyFactory::create_from_config(
+        let decode_policy = PolicyFactory::create_from_config_with_prefix_home(
             decode_policy_config.unwrap_or(main_policy_config),
             Some(&kv_affinity_table),
+            prefix_home_tokens,
+            prefix_home_load_slack,
         );
 
         // Set the prefill and decode policies in the registry

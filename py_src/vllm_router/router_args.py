@@ -130,6 +130,10 @@ class RouterArgs:
     # Explicit opt-in for credentials over plaintext gRPC; preserve positional slots.
     allow_plaintext_grpc_worker_auth: bool = False
     kv_aware_completion_history: bool = False
+    # Prefix-Home cold-miss placement and Peer-L1 load-shedding hint; preserve positional slots.
+    prefix_home_tokens: int = 0
+    prefix_home_load_slack: int = 4
+    enable_peer_l1_hint: bool = False
 
     @staticmethod
     def add_cli_args(
@@ -297,6 +301,27 @@ class RouterArgs:
             action="store_true",
             default=RouterArgs.kv_aware_completion_history,
             help="Use bounded prefix history to break eligible Regular kv_aware ties",
+        )
+        parser.add_argument(
+            f"--{prefix}prefix-home-tokens",
+            type=int,
+            default=RouterArgs.prefix_home_tokens,
+            help="Number of leading prompt tokens used for Rendezvous-hash "
+            "Prefix-Home cold-miss placement in cache_aware (0 disables).",
+        )
+        parser.add_argument(
+            f"--{prefix}prefix-home-load-slack",
+            type=int,
+            default=RouterArgs.prefix_home_load_slack,
+            help="Maximum extra in-flight requests above pool minimum load "
+            "before a Prefix-Home owner sheds traffic to the least-loaded worker.",
+        )
+        parser.add_argument(
+            f"--{prefix}enable-peer-l1-hint",
+            action="store_true",
+            default=RouterArgs.enable_peer_l1_hint,
+            help="Emit X-Peer-L1-Hint on PD prefill HTTP requests when load "
+            "shedding overrides a warm cache or Prefix-Home owner.",
         )
         parser.add_argument(
             f"--{prefix}session-affinity",
@@ -826,6 +851,11 @@ class RouterArgs:
             raise ValueError(
                 "prefix_preparation_timeout_ms must be between 1 and 60000"
             )
+
+        if self.prefix_home_tokens < 0:
+            raise ValueError("prefix_home_tokens must be >= 0")
+        if self.prefix_home_load_slack < 0:
+            raise ValueError("prefix_home_load_slack must be >= 0")
 
         if self.wasm_middleware_sha256 and not self.wasm_middleware:
             raise ValueError("wasm_middleware_sha256 requires wasm_middleware")

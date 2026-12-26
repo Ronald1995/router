@@ -219,6 +219,21 @@ struct CliArgs {
     #[arg(long, default_value_t = false)]
     kv_aware_completion_history: bool,
 
+    /// Number of leading prompt tokens used for Rendezvous-hash Prefix-Home
+    /// cold-miss placement in cache_aware (0 disables Prefix-Home).
+    #[arg(long, default_value_t = 0)]
+    prefix_home_tokens: usize,
+
+    /// Maximum extra in-flight requests above pool minimum load before a
+    /// Prefix-Home owner sheds traffic to the least-loaded worker.
+    #[arg(long, default_value_t = 4)]
+    prefix_home_load_slack: usize,
+
+    /// Emit X-Peer-L1-Hint on PD prefill HTTP requests when load shedding
+    /// overrides a warm cache or Prefix-Home owner.
+    #[arg(long, default_value_t = false)]
+    enable_peer_l1_hint: bool,
+
     /// Pin a session to the worker that served it. `off` leaves every current
     /// launch line unchanged. `hard` never moves a pin because of load.
     /// `kv_aware`, `sticky_least_loaded`, `consistent_hash`, and
@@ -766,6 +781,9 @@ impl CliArgs {
             disable_circuit_breaker: self.disable_circuit_breaker,
             kv_aware_session_affinity_ttl_secs: self.kv_aware_session_affinity_ttl_secs,
             kv_aware_completion_history: self.kv_aware_completion_history,
+            prefix_home_tokens: self.prefix_home_tokens,
+            prefix_home_load_slack: self.prefix_home_load_slack,
+            enable_peer_l1_hint: self.enable_peer_l1_hint,
             session_affinity: match self.session_affinity.as_str() {
                 "hard" => vllm_router_rs::config::SessionAffinityMode::Hard,
                 _ => vllm_router_rs::config::SessionAffinityMode::Off,
@@ -1045,6 +1063,42 @@ mod tests {
                 .unwrap();
             assert_eq!(config.kv_aware_completion_history, enabled);
         }
+    }
+
+    #[test]
+    fn prefix_home_and_peer_l1_hint_cli_options() {
+        let default_config = CliArgs::try_parse_from([
+            "vllm-router",
+            "--policy",
+            "cache_aware",
+            "--worker-urls",
+            "http://127.0.0.1:8000",
+        ])
+        .unwrap()
+        .to_router_config(vec![])
+        .unwrap();
+        assert_eq!(default_config.prefix_home_tokens, 0);
+        assert_eq!(default_config.prefix_home_load_slack, 4);
+        assert!(!default_config.enable_peer_l1_hint);
+
+        let enabled_config = CliArgs::try_parse_from([
+            "vllm-router",
+            "--policy",
+            "cache_aware",
+            "--worker-urls",
+            "http://127.0.0.1:8000",
+            "--prefix-home-tokens",
+            "64",
+            "--prefix-home-load-slack",
+            "2",
+            "--enable-peer-l1-hint",
+        ])
+        .unwrap()
+        .to_router_config(vec![])
+        .unwrap();
+        assert_eq!(enabled_config.prefix_home_tokens, 64);
+        assert_eq!(enabled_config.prefix_home_load_slack, 2);
+        assert!(enabled_config.enable_peer_l1_hint);
     }
 
     #[test]
