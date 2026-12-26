@@ -136,7 +136,7 @@ pub(super) fn select_stage_with_hint(
                     let min_occupancy = occupancy.iter().copied().min().unwrap_or(0);
                     if occupancy[home] <= min_occupancy.saturating_add(kv.prefix_home_load_slack())
                     {
-                        Some((home, None))
+                        Some((home, None, Some("pinned"), None))
                     } else {
                         let intra_cell_pick = cell_positions.as_deref().and_then(|cell_pos| {
                             let cell_min = cell_pos.iter().map(|&i| occupancy[i]).min()?;
@@ -152,6 +152,7 @@ pub(super) fn select_stage_with_hint(
                                 None
                             }
                         });
+                        let spilled_cell = cell_positions.is_some() && intra_cell_pick.is_none();
                         let picked = match intra_cell_pick {
                             Some(pos) => Some(pos),
                             None => kv.pick_prefill(&costs, &occupancy),
@@ -160,12 +161,18 @@ pub(super) fn select_stage_with_hint(
                             let raw_hint =
                                 (picked != home).then(|| projected[home].url().to_owned());
                             let hint = filter_hint(projected[picked].url(), raw_hint);
-                            (picked, hint)
+                            let ph_outcome = if spilled_cell {
+                                "cell_spillover"
+                            } else {
+                                "overload_shed"
+                            };
+                            let hint_reason = hint.is_some().then_some("prefix_home_overload");
+                            (picked, hint, Some(ph_outcome), hint_reason)
                         })
                     }
                 } else {
                     kv.pick_prefill(&costs, &occupancy)
-                        .map(|picked| (picked, None))
+                        .map(|picked| (picked, None, None, None))
                 }
             } else {
                 kv.pick_prefill(&costs, &occupancy).map(|picked| {
@@ -198,10 +205,11 @@ pub(super) fn select_stage_with_hint(
                             None
                         };
                     let hint = filter_hint(projected[picked].url(), raw_hint);
-                    (picked, hint)
+                    let hint_reason = hint.is_some().then_some("kv_cost_shed");
+                    (picked, hint, None, hint_reason)
                 })
             };
-            if let Some((picked, prefill_peer_hint)) = selection {
+            if let Some((picked, prefill_peer_hint, prefix_home_outcome, hint_reason)) = selection {
                 let (input, _, _) = &inputs[picked];
                 let estimate = work[picked];
                 let new_tokens = estimate.new_prefill_tokens;
@@ -215,6 +223,16 @@ pub(super) fn select_stage_with_hint(
                     crate::metrics::RouterMetrics::record_prefix_routing_decision(
                         "kv_aware", "prefill", outcome,
                     );
+                    if let Some(ph_outcome) = prefix_home_outcome {
+                        crate::metrics::RouterMetrics::record_prefix_home_decision(
+                            "prefill", ph_outcome,
+                        );
+                    }
+                    if let Some(reason) = hint_reason {
+                        crate::metrics::RouterMetrics::record_peer_l1_hint_emitted(
+                            "prefill", "kv_aware", reason,
+                        );
+                    }
                 }
                 projected[picked].record_policy_decision(policy.name());
                 return Some((

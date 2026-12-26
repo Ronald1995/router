@@ -186,6 +186,14 @@ pub fn init_metrics() {
         "vllm_router_prefix_routing_decisions_total",
         "Prefix routing decisions by policy, stage and outcome"
     );
+    describe_counter!(
+        "vllm_router_peer_l1_hint_emitted_total",
+        "Peer-L1 hints emitted by stage, policy and load-shedding reason"
+    );
+    describe_counter!(
+        "vllm_router_prefix_home_decisions_total",
+        "Prefix-Home cold-miss placement decisions by stage and outcome"
+    );
     describe_counter!("vllm_router_cache_hits_total", "Total cache hits");
     describe_counter!("vllm_router_cache_misses_total", "Total cache misses");
     describe_gauge!(
@@ -791,6 +799,34 @@ impl RouterMetrics {
     ) {
         counter!("vllm_router_prefix_routing_decisions_total",
             "policy" => policy, "stage" => stage, "outcome" => outcome)
+        .increment(1);
+    }
+
+    /// Record a Peer-L1 hint emitted when load shedding overrides a warm cache
+    /// or Prefix-Home owner (`reason`: `"load_imbalance"`, `"prefix_home_overload"`,
+    /// or `"kv_cost_shed"`).
+    pub fn record_peer_l1_hint_emitted(
+        stage: &'static str,
+        policy: &'static str,
+        reason: &'static str,
+    ) {
+        counter!(
+            "vllm_router_peer_l1_hint_emitted_total",
+            "stage" => stage,
+            "policy" => policy,
+            "reason" => reason
+        )
+        .increment(1);
+    }
+
+    /// Record a Prefix-Home cold-miss placement decision by stage and outcome
+    /// (`"pinned"`, `"overload_shed"`, or `"cell_spillover"`).
+    pub fn record_prefix_home_decision(stage: &'static str, outcome: &'static str) {
+        counter!(
+            "vllm_router_prefix_home_decisions_total",
+            "stage" => stage,
+            "outcome" => outcome
+        )
         .increment(1);
     }
 

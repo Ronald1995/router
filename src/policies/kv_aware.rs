@@ -2754,104 +2754,134 @@ impl KvAwarePolicy {
             let bound_position = affinity_position.filter(|&position| !excluded(position));
             let used_binding = bound_position.is_some();
             let mut history_pins = None;
-            let (position, mut record, peer_hint) = match bound_position {
-                Some(position) => (position, acquired, None),
-                None => {
-                    if let Some(record) = acquired {
-                        record.release_ref();
-                    }
-                    let eligible = Self::eligible_positions(workers, &plan, excluded_workers);
-                    let eligible_positions: Vec<usize> = match &eligible {
-                        Some(list) => list.clone(),
-                        None => (0..candidates.len()).collect(),
-                    };
-                    let max_credited = eligible_positions
-                        .iter()
-                        .map(|&i| credited_per_candidate[i])
-                        .max()
-                        .unwrap_or(0);
-                    if plan.has_tokens && max_credited == 0 && self.prefix_home_tokens > 0 {
-                        let prefix_key = eligible_positions
+            let (position, mut record, peer_hint, prefix_home_outcome, hint_reason) =
+                match bound_position {
+                    Some(position) => (position, acquired, None, None, None),
+                    None => {
+                        if let Some(record) = acquired {
+                            record.release_ref();
+                        }
+                        let eligible = Self::eligible_positions(workers, &plan, excluded_workers);
+                        let eligible_positions: Vec<usize> = match &eligible {
+                            Some(list) => list.clone(),
+                            None => (0..candidates.len()).collect(),
+                        };
+                        let max_credited = eligible_positions
                             .iter()
-                            .find_map(|&i| {
-                                input
-                                    .tokens
-                                    .prompts_for(workers[plan.healthy[i]].as_ref())
-                                    .iter()
-                                    .find(|ids| !ids.is_empty())
-                            })
-                            .and_then(|ids| {
-                                super::prefix_home_token_key(
-                                    ids,
-                                    self.prefix_home_tokens,
-                                    lora_name,
-                                    cache_salt,
-                                )
-                            });
-                        let eligible_worker_indices: Vec<usize> = eligible_positions
-                            .iter()
-                            .map(|&pos| plan.healthy[pos])
-                            .collect();
-                        let home_with_cell = prefix_key.as_deref().and_then(|key| {
-                            self.cell_topology
-                                .two_level_prefix_home(workers, &eligible_worker_indices, key)
-                                .map(|(offset, cell_offsets)| {
-                                    let home = eligible_positions[offset];
-                                    let cell_positions = cell_offsets.map(|offsets| {
-                                        offsets
-                                            .into_iter()
-                                            .map(|off| eligible_positions[off])
-                                            .collect::<Vec<_>>()
-                                    });
-                                    (home, cell_positions)
-                                })
-                        });
-                        if let Some((home, cell_positions)) = home_with_cell {
-                            let min_occ = eligible_positions
+                            .map(|&i| credited_per_candidate[i])
+                            .max()
+                            .unwrap_or(0);
+                        if plan.has_tokens && max_credited == 0 && self.prefix_home_tokens > 0 {
+                            let prefix_key = eligible_positions
                                 .iter()
-                                .map(|&pos| components[pos].batchsize)
-                                .min()
-                                .unwrap_or(0);
-                            if components[home].batchsize
-                                <= min_occ.saturating_add(self.prefix_home_load_slack)
-                            {
-                                (home, None, None)
-                            } else {
-                                let intra_cell = cell_positions.filter(|cell_pos| {
-                                    cell_pos
+                                .find_map(|&i| {
+                                    input
+                                        .tokens
+                                        .prompts_for(workers[plan.healthy[i]].as_ref())
                                         .iter()
-                                        .map(|&pos| components[pos].batchsize)
-                                        .min()
-                                        .is_some_and(|cell_min| {
-                                            cell_min
-                                                <= min_occ
-                                                    .saturating_add(self.prefix_home_load_slack)
-                                        })
+                                        .find(|ids| !ids.is_empty())
+                                })
+                                .and_then(|ids| {
+                                    super::prefix_home_token_key(
+                                        ids,
+                                        self.prefix_home_tokens,
+                                        lora_name,
+                                        cache_salt,
+                                    )
                                 });
-                                let pick_subset = intra_cell.as_deref().or(eligible.as_deref());
+                            let eligible_worker_indices: Vec<usize> = eligible_positions
+                                .iter()
+                                .map(|&pos| plan.healthy[pos])
+                                .collect();
+                            let home_with_cell = prefix_key.as_deref().and_then(|key| {
+                                self.cell_topology
+                                    .two_level_prefix_home(workers, &eligible_worker_indices, key)
+                                    .map(|(offset, cell_offsets)| {
+                                        let home = eligible_positions[offset];
+                                        let cell_positions = cell_offsets.map(|offsets| {
+                                            offsets
+                                                .into_iter()
+                                                .map(|off| eligible_positions[off])
+                                                .collect::<Vec<_>>()
+                                        });
+                                        (home, cell_positions)
+                                    })
+                            });
+                            if let Some((home, cell_positions)) = home_with_cell {
+                                let min_occ = eligible_positions
+                                    .iter()
+                                    .map(|&pos| components[pos].batchsize)
+                                    .min()
+                                    .unwrap_or(0);
+                                if components[home].batchsize
+                                    <= min_occ.saturating_add(self.prefix_home_load_slack)
+                                {
+                                    (home, None, None, Some("pinned"), None)
+                                } else {
+                                    let has_cell_positions = cell_positions.is_some();
+                                    let intra_cell = cell_positions.filter(|cell_pos| {
+                                        cell_pos
+                                            .iter()
+                                            .map(|&pos| components[pos].batchsize)
+                                            .min()
+                                            .is_some_and(|cell_min| {
+                                                cell_min
+                                                    <= min_occ
+                                                        .saturating_add(self.prefix_home_load_slack)
+                                            })
+                                    });
+                                    let spilled_cell = has_cell_positions && intra_cell.is_none();
+                                    let pick_subset =
+                                        intra_cell.as_deref().or(eligible.as_deref());
+                                    let mut position = self.pick_position(
+                                        plan.has_tokens,
+                                        &costs,
+                                        &components,
+                                        pick_subset,
+                                    )?;
+                                    if let Some(hints) = &mut hints {
+                                        (position, history_pins) = hints.refine(
+                                            position,
+                                            pick_subset,
+                                            &costs,
+                                            &components,
+                                            &candidates,
+                                            &plan,
+                                        );
+                                    }
+                                    let raw_hint = (position != home)
+                                        .then(|| workers[plan.healthy[home]].url().to_owned());
+                                    let hint = self.cell_topology.filter_peer_hint(
+                                        workers[plan.healthy[position]].url(),
+                                        raw_hint,
+                                    );
+                                    let ph_outcome = if spilled_cell {
+                                        "cell_spillover"
+                                    } else {
+                                        "overload_shed"
+                                    };
+                                    let hint_reason =
+                                        hint.is_some().then_some("prefix_home_overload");
+                                    (position, None, hint, Some(ph_outcome), hint_reason)
+                                }
+                            } else {
                                 let mut position = self.pick_position(
                                     plan.has_tokens,
                                     &costs,
                                     &components,
-                                    pick_subset,
+                                    eligible.as_deref(),
                                 )?;
                                 if let Some(hints) = &mut hints {
                                     (position, history_pins) = hints.refine(
                                         position,
-                                        pick_subset,
+                                        eligible.as_deref(),
                                         &costs,
                                         &components,
                                         &candidates,
                                         &plan,
                                     );
                                 }
-                                let raw_hint = (position != home)
-                                    .then(|| workers[plan.healthy[home]].url().to_owned());
-                                let hint = self.cell_topology.filter_peer_hint(
-                                    workers[plan.healthy[position]].url(),
-                                    raw_hint,
-                                );
-                                (position, None, hint)
+                                (position, None, None, None, None)
                             }
                         } else {
                             let mut position = self.pick_position(
@@ -2870,74 +2900,59 @@ impl KvAwarePolicy {
                                     &plan,
                                 );
                             }
-                            (position, None, None)
-                        }
-                    } else {
-                        let mut position = self.pick_position(
-                            plan.has_tokens,
-                            &costs,
-                            &components,
-                            eligible.as_deref(),
-                        )?;
-                        if let Some(hints) = &mut hints {
-                            (position, history_pins) = hints.refine(
-                                position,
-                                eligible.as_deref(),
-                                &costs,
-                                &components,
-                                &candidates,
-                                &plan,
+                            let raw_hint = if max_credited > 0
+                                && credited_per_candidate[position] < max_credited
+                            {
+                                let picked_cell = self
+                                    .cell_topology
+                                    .cell_of(workers[plan.healthy[position]].as_ref());
+                                eligible_positions
+                                    .iter()
+                                    .copied()
+                                    .filter(|&i| {
+                                        i != position && credited_per_candidate[i] == max_credited
+                                    })
+                                    .min_by(|&a, &b| {
+                                        let a_remote = u8::from(
+                                            picked_cell.is_some()
+                                                && self
+                                                    .cell_topology
+                                                    .cell_of(workers[plan.healthy[a]].as_ref())
+                                                    != picked_cell,
+                                        );
+                                        let b_remote = u8::from(
+                                            picked_cell.is_some()
+                                                && self
+                                                    .cell_topology
+                                                    .cell_of(workers[plan.healthy[b]].as_ref())
+                                                    != picked_cell,
+                                        );
+                                        a_remote
+                                            .cmp(&b_remote)
+                                            .then_with(|| {
+                                                components[a]
+                                                    .batchsize
+                                                    .cmp(&components[b].batchsize)
+                                            })
+                                            .then_with(|| {
+                                                workers[plan.healthy[a]]
+                                                    .url()
+                                                    .cmp(workers[plan.healthy[b]].url())
+                                            })
+                                    })
+                                    .map(|owner| workers[plan.healthy[owner]].url().to_owned())
+                            } else {
+                                None
+                            };
+                            let hint = self.cell_topology.filter_peer_hint(
+                                workers[plan.healthy[position]].url(),
+                                raw_hint,
                             );
+                            let hint_reason = hint.is_some().then_some("kv_cost_shed");
+                            (position, None, hint, None, hint_reason)
                         }
-                        let raw_hint = if max_credited > 0
-                            && credited_per_candidate[position] < max_credited
-                        {
-                            let picked_cell = self
-                                .cell_topology
-                                .cell_of(workers[plan.healthy[position]].as_ref());
-                            eligible_positions
-                                .iter()
-                                .copied()
-                                .filter(|&i| {
-                                    i != position && credited_per_candidate[i] == max_credited
-                                })
-                                .min_by(|&a, &b| {
-                                    let a_remote = u8::from(
-                                        picked_cell.is_some()
-                                            && self
-                                                .cell_topology
-                                                .cell_of(workers[plan.healthy[a]].as_ref())
-                                                != picked_cell,
-                                    );
-                                    let b_remote = u8::from(
-                                        picked_cell.is_some()
-                                            && self
-                                                .cell_topology
-                                                .cell_of(workers[plan.healthy[b]].as_ref())
-                                                != picked_cell,
-                                    );
-                                    a_remote
-                                        .cmp(&b_remote)
-                                        .then_with(|| {
-                                            components[a].batchsize.cmp(&components[b].batchsize)
-                                        })
-                                        .then_with(|| {
-                                            workers[plan.healthy[a]]
-                                                .url()
-                                                .cmp(workers[plan.healthy[b]].url())
-                                        })
-                                })
-                                .map(|owner| workers[plan.healthy[owner]].url().to_owned())
-                        } else {
-                            None
-                        };
-                        let hint = self
-                            .cell_topology
-                            .filter_peer_hint(workers[plan.healthy[position]].url(), raw_hint);
-                        (position, None, hint)
                     }
-                }
-            };
+                };
             let binding = &plan.bindings[position];
             let target = binding.target.clone();
             let (worker_index, decision) =
@@ -3096,6 +3111,14 @@ impl KvAwarePolicy {
             crate::metrics::RouterMetrics::record_prefix_routing_decision(
                 "kv_aware", "regular", outcome,
             );
+            if let Some(ph_outcome) = prefix_home_outcome {
+                crate::metrics::RouterMetrics::record_prefix_home_decision("regular", ph_outcome);
+            }
+            if let Some(reason) = hint_reason {
+                crate::metrics::RouterMetrics::record_peer_l1_hint_emitted(
+                    "regular", "kv_aware", reason,
+                );
+            }
             tracing::debug!(
                 outcome,
                 worker = workers[worker_index].url(),

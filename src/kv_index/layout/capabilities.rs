@@ -393,17 +393,32 @@ impl CacheCapabilities {
             }
             let kind = match (group.kind.as_str(), group.spec_type.as_str()) {
                 ("full_attention", "FullAttentionSpec") if group.sliding_window.is_none() => {
-                    GroupRule::FullAttention
+                    match group.cache_role.as_deref() {
+                        None => GroupRule::FullAttention,
+                        Some("summary") => {
+                            let declared = group
+                                .tokens_per_state
+                                .as_deref()
+                                .ok_or("summary cache role requires tokens_per_state")?;
+                            let tokens_per_state = declared
+                                .parse::<u32>()
+                                .ok()
+                                .ok_or("unsupported compressed attention group")?;
+                            GroupRule::CompressedFullAttention { tokens_per_state }
+                        }
+                        Some(_) => return Err("unsupported group kind"),
+                    }
                 }
                 ("mla_attention", "MLAAttentionSpec")
                     if group.sliding_window.is_none()
                         && group
                             .cache_role
                             .as_deref()
-                            .is_none_or(|role| matches!(role, "sparse" | "indexer")) =>
+                            .is_none_or(|role| matches!(role, "sparse" | "indexer" | "summary")) =>
                 {
-                    // Sparse MLA and its persistent indexer use the same
-                    // full-prefix lookup with an explicit token-to-state ratio.
+                    // Sparse MLA, its persistent indexer, and Step5/Step4Pro
+                    // summary KV groups use full-prefix lookup with an explicit
+                    // token-to-state compression ratio.
                     match group.tokens_per_state.as_deref() {
                         // Declared but malformed: the engine would not honor
                         // this shape, so the layout is refused.

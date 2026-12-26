@@ -1230,4 +1230,174 @@ mod tests {
             Some(prefill[home_p].url())
         );
     }
+
+    #[test]
+    fn kv_aware_pd_prefill_emits_peer_hint_and_prefix_home_prometheus_metrics() {
+        use crate::kv_index::source::test_support::{full_binding, warm_full};
+        use crate::kv_index::{CacheKey, RoutableTarget};
+        use crate::policies::{KvAwarePolicy, PromptHashes};
+        use std::collections::HashMap;
+
+        struct TokenLoads {
+            loads: HashMap<PdEndpoint, StageLoad>,
+        }
+
+        impl PdReadLoad for TokenLoads {
+            fn active_endpoints(&self) -> impl Iterator<Item = (Stage, &PdEndpoint)> {
+                std::iter::empty()
+            }
+
+            fn sample(&self, _stage: Stage, endpoint: &PdEndpoint) -> StageLoad {
+                self.loads.get(endpoint).copied().unwrap_or(StageLoad {
+                    requests: 0,
+                    tokens: Some(0),
+                })
+            }
+        }
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+
+        let prefill = [worker("http://mp0:8000"), worker("http://mp1:8000")];
+        let decode = [worker("http://md0:8001")];
+        let warm_prompt: Vec<u32> = (1..=33).collect();
+        let cold_prompt: Vec<u32> = (101..=133).collect();
+        let policy = KvAwarePolicy::default().with_prefix_home(4, 1);
+        for (idx, w) in prefill.iter().enumerate() {
+            let target = RoutableTarget {
+                instance_id: Arc::from(w.base_url()),
+                dp_rank: 0,
+            };
+            let binding = Arc::new(full_binding(target.clone(), 16));
+            binding.begin_empty(0);
+            if idx == 0 {
+                warm_full(&binding, 0, &warm_prompt[..32]);
+            }
+            policy.register_target_with_cache_identity(
+                w.url(),
+                target,
+                CacheKey {
+                    model: Arc::from("model"),
+                    block_size: 16,
+                },
+                binding,
+            );
+        }
+
+        let make_inputs = |prompt: Vec<u32>| {
+            let prompts: Arc<[Vec<u32>]> = Arc::from([prompt]);
+            let price_inputs: Vec<_> = prefill
+                .iter()
+                .map(|w| (w.as_ref(), prompts.as_ref(), true))
+                .collect();
+            let prices = kv_aware_ops(&policy)
+                .unwrap()
+                .prepare_prefill_prices(&price_inputs, &mut PromptHashes::new())
+                .unwrap();
+            let prefill_inputs: HashMap<String, PdPrefillInput> = prefill
+                .iter()
+                .map(|w| {
+                    (
+                        w.base_url().to_owned(),
+                        PdPrefillInput {
+                            prompts: Some(prompts.clone()),
+                            image: None,
+                            allow_credit: true,
+                            fallback_reason: None,
+                        },
+                    )
+                })
+                .collect();
+            (prefill_inputs, prices)
+        };
+
+        let (warm_inputs, warm_prices) = make_inputs(warm_prompt);
+        let warm_validated = warm_prices.validate(&prefill);
+        let warm_ctx = PdRequestContext {
+            worker_pairs: None,
+            prefill_inputs: Some(&warm_inputs),
+            model_id: None,
+            legacy_policy_input: None,
+            prefill_cache: None,
+            decode_cache: None,
+            headers: None,
+            affinity_key: None,
+            lora_name: None,
+            cache_salt: None,
+            prefill_pricing: Some(StagePricing::Validated(&warm_validated)),
+            decode_pricing: None,
+            route: "/v1/completions",
+            probe: false,
+        };
+        let mut shed_loads = HashMap::new();
+        shed_loads.insert(
+            PdEndpoint::for_worker(prefill[0].as_ref()),
+            StageLoad {
+                requests: 3,
+                tokens: Some(500),
+            },
+        );
+        let (cold_inputs, cold_prices) = make_inputs(cold_prompt);
+        let cold_validated = cold_prices.validate(&prefill);
+        let cold_ctx = PdRequestContext {
+            worker_pairs: None,
+            prefill_inputs: Some(&cold_inputs),
+            model_id: None,
+            legacy_policy_input: None,
+            prefill_cache: None,
+            decode_cache: None,
+            headers: None,
+            affinity_key: None,
+            lora_name: None,
+            cache_salt: None,
+            prefill_pricing: Some(StagePricing::Validated(&cold_validated)),
+            decode_pricing: None,
+            route: "/v1/completions",
+            probe: false,
+        };
+
+        metrics::with_local_recorder(&recorder, || {
+            // 1. High-hit kv_cost_shed emits peer_l1_hint_emitted_total{reason="kv_cost_shed"}
+            let shed = select_pair(
+                &TokenLoads { loads: shed_loads },
+                &prefill,
+                &decode,
+                &policy,
+                &policy,
+                &warm_ctx,
+                true,
+            )
+            .unwrap();
+            assert_eq!(shed.prefill_peer_hint.as_deref(), Some("http://mp0:8000"));
+
+            // 2. Cold miss pins to Prefix-Home -> prefix_home_decisions_total{outcome="pinned"}
+            let pinned = select_pair(
+                &TokenLoads {
+                    loads: HashMap::new(),
+                },
+                &prefill,
+                &decode,
+                &policy,
+                &policy,
+                &cold_ctx,
+                true,
+            )
+            .unwrap();
+            assert!(pinned.prefill_peer_hint.is_none());
+        });
+
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(
+                "vllm_router_peer_l1_hint_emitted_total{stage=\"prefill\",policy=\"kv_aware\",reason=\"kv_cost_shed\"} 1"
+            ),
+            "missing kv_cost_shed metric in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "vllm_router_prefix_home_decisions_total{stage=\"prefill\",outcome=\"pinned\"} 1"
+            ),
+            "missing prefill pinned metric in:\n{rendered}"
+        );
+    }
 }

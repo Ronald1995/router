@@ -600,7 +600,7 @@ impl CacheAwarePolicy {
         let has_cache_hit = best_rate > self.config.cache_threshold as f64;
         let use_prefix = !imbalanced && has_cache_hit;
 
-        let (position, peer_hint, outcome) = if imbalanced {
+        let (position, peer_hint, outcome, prefix_home_outcome, hint_reason) = if imbalanced {
             let (home_owner, owner_cell_positions) = if has_cache_hit {
                 let owner = Self::pick_best_rate_owner_any(workers, &healthy, &matches, best_rate);
                 let cell_pos = owner.and_then(|pos| {
@@ -651,14 +651,15 @@ impl CacheAwarePolicy {
             let peer_hint = self
                 .cell_topology
                 .filter_peer_hint(workers[healthy[position]].url(), raw_hint);
-            (position, peer_hint, "load_imbalance")
+            let hint_reason = peer_hint.is_some().then_some("load_imbalance");
+            (position, peer_hint, "load_imbalance", None, hint_reason)
         } else if use_prefix {
             let position = Self::pick_least_loaded(
                 (0..healthy.len())
                     .filter(|&i| matches[i].1 == best_rate)
                     .map(|i| (i, workers[healthy[i]].load())),
             )?;
-            (position, None, "prefix_hit")
+            (position, None, "prefix_hit", None, None)
         } else if let Some((home_pos, home_cell_positions)) = self.prefix_home_owner_with_cell(
             workers,
             &healthy,
@@ -667,7 +668,7 @@ impl CacheAwarePolicy {
         ) {
             let home_load = workers[healthy[home_pos]].load();
             if home_load <= min_load.saturating_add(self.prefix_home_load_slack) {
-                (home_pos, None, "prefix_home")
+                (home_pos, None, "prefix_home", Some("pinned"), None)
             } else {
                 // First try intra-cell shedding; if the entire home cell is
                 // overloaded, spill over to the least-loaded healthy worker.
@@ -684,6 +685,7 @@ impl CacheAwarePolicy {
                         None
                     }
                 });
+                let spilled_cell = home_cell_positions.is_some() && intra_cell_pos.is_none();
                 let position = match intra_cell_pos {
                     Some(pos) => pos,
                     None => Self::pick_least_loaded(
@@ -695,13 +697,25 @@ impl CacheAwarePolicy {
                 let peer_hint = self
                     .cell_topology
                     .filter_peer_hint(workers[healthy[position]].url(), raw_hint);
-                (position, peer_hint, "prefix_home_overload")
+                let ph_outcome = if spilled_cell {
+                    "cell_spillover"
+                } else {
+                    "overload_shed"
+                };
+                let hint_reason = peer_hint.is_some().then_some("prefix_home_overload");
+                (
+                    position,
+                    peer_hint,
+                    "prefix_home_overload",
+                    Some(ph_outcome),
+                    hint_reason,
+                )
             }
         } else {
             let position = Self::pick_least_loaded(
                 (0..healthy.len()).map(|i| (i, workers[healthy[i]].load())),
             )?;
-            (position, None, "prefix_miss")
+            (position, None, "prefix_miss", None, None)
         };
 
         let index = healthy[position];
@@ -710,6 +724,12 @@ impl CacheAwarePolicy {
         }
         if !probe {
             RouterMetrics::record_prefix_routing_decision("cache_aware", stage, outcome);
+            if let Some(ph_outcome) = prefix_home_outcome {
+                RouterMetrics::record_prefix_home_decision(stage, ph_outcome);
+            }
+            if let Some(reason) = hint_reason {
+                RouterMetrics::record_peer_l1_hint_emitted(stage, "cache_aware", reason);
+            }
         }
         debug!(
             stage,
@@ -2378,5 +2398,103 @@ mod tests {
             .unwrap();
         assert_eq!(picked_spill_allowed, remote_workers[1]);
         assert_eq!(hint_spill_allowed.as_deref(), Some(workers[home].url()));
+    }
+
+    #[test]
+    fn prefix_home_and_peer_l1_hint_prometheus_metrics_increment_at_decision_points() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+
+        let (policy, workers) = cache_fixture(
+            3,
+            CacheAwareConfig {
+                cache_threshold: 0.5,
+                balance_abs_threshold: 4,
+                balance_rel_threshold: 1.5,
+                ..Default::default()
+            },
+        );
+        let policy = policy.with_prefix_home(4, 1);
+
+        let prompt_a = [1u32, 2, 3, 4, 5, 6];
+        let prompt_b = [1u32, 2, 3, 4, 9, 10];
+        metrics::with_local_recorder(&recorder, || {
+            // 1. Cold miss pins to Prefix-Home -> prefix_home_decisions_total{outcome="pinned"}
+            let prep = policy
+                .prepare_selection(
+                    &workers,
+                    KvRequestTokens::Shared(Some(&prompt_a)),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            let (home, hint) = policy
+                .select_prepared_with_hint(&workers, Some(&prep), "prefill", false)
+                .unwrap();
+            assert!(hint.is_none());
+
+            // 2. Overload home within balance threshold -> prefix_home_overload hint
+            for _ in 0..3 {
+                workers[home].increment_load();
+            }
+            let prep_shed = policy
+                .prepare_selection(
+                    &workers,
+                    KvRequestTokens::Shared(Some(&prompt_b)),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            let (_, shed_hint) = policy
+                .select_prepared_with_hint(&workers, Some(&prep_shed), "prefill", false)
+                .unwrap();
+            assert!(shed_hint.is_some());
+
+            // 3. Push past imbalance threshold on warm prompt_a -> load_imbalance hint
+            for _ in 0..6 {
+                workers[home].increment_load();
+            }
+            let prep_hot = policy
+                .prepare_selection(
+                    &workers,
+                    KvRequestTokens::Shared(Some(&prompt_a)),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            let (_, imb_hint) = policy
+                .select_prepared_with_hint(&workers, Some(&prep_hot), "prefill", false)
+                .unwrap();
+            assert!(imb_hint.is_some());
+        });
+
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(
+                "vllm_router_prefix_home_decisions_total{stage=\"prefill\",outcome=\"pinned\"} 1"
+            ),
+            "missing pinned metric in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "vllm_router_prefix_home_decisions_total{stage=\"prefill\",outcome=\"overload_shed\"} 1"
+            ),
+            "missing overload_shed metric in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "vllm_router_peer_l1_hint_emitted_total{stage=\"prefill\",policy=\"cache_aware\",reason=\"prefix_home_overload\"} 1"
+            ),
+            "missing prefix_home_overload hint metric in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "vllm_router_peer_l1_hint_emitted_total{stage=\"prefill\",policy=\"cache_aware\",reason=\"load_imbalance\"} 1"
+            ),
+            "missing load_imbalance hint metric in:\n{rendered}"
+        );
     }
 }

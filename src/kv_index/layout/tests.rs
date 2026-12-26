@@ -1211,4 +1211,129 @@ mod declarations {
             }
         }
     }
+
+    /// Step5 / Step4Pro hybrid KV layout: FullAttention + SWA + Summary
+    /// (compressed full-prefix group with `cache_role: "summary"` and
+    /// `tokens_per_state: "16"`). Verifies layout parsing, binding, live KV
+    /// event ingestion, and common restore boundary computation across all 3
+    /// groups.
+    #[test]
+    fn step5_hybrid_full_swa_summary_layout_binds_and_restores_common_prefix() {
+        use crate::config::RoutingMode;
+        use crate::kv_index::source::test_support::{event_batch, stored_block};
+        use crate::kv_index::wire::{ExternalBlockHash, KVEvent};
+
+        let worker = "http://step5-prefill:8000";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("step5_layout.json");
+        let layout_json = serde_json::json!({
+            worker: {
+                "ranks": [{
+                    "rank": 0,
+                    "hash_block_size": 64,
+                    "speculative_tokens": 0,
+                    "groups": [
+                        {"kind": "full_attention", "block_size": 64},
+                        {"kind": "sliding_window", "block_size": 64, "sliding_window": 128},
+                        {
+                            "kind": "full_attention",
+                            "block_size": 64,
+                            "cache_role": "summary",
+                            "tokens_per_state": "16"
+                        }
+                    ]
+                }]
+            }
+        });
+        std::fs::write(&path, serde_json::to_vec(&layout_json).unwrap()).unwrap();
+
+        let mode = RoutingMode::VllmPrefillDecode {
+            prefill_urls: vec![(worker.into(), None)],
+            decode_urls: vec!["http://step5-decode:8001".into()],
+            prefill_policy: None,
+            decode_policy: None,
+            discovery_address: None,
+        };
+        let mut pd = std::collections::HashMap::new();
+        crate::kv_index::apply_kv_layout_file(&path, &mode, &mut Default::default(), &mut pd)
+            .expect("Step5 FullAttention + SWA + Summary layout must parse");
+        let mut layout = pd.remove(worker).unwrap().hybrid.unwrap();
+        let source = EventSource {
+            source: Arc::from(worker),
+            dp_rank: 0,
+            pub_endpoint: "inproc://step5-pub".into(),
+            replay_endpoint: Some("inproc://step5-replay".into()),
+            topic: "step5-topic".into(),
+            hwm: None,
+        };
+        layout.ranks[0].model = "step5-pro".into();
+        layout.ranks[0].publisher_topic = Some(source.topic.clone());
+
+        let binding = layout
+            .bind_worker_source(&source, "step5-pro", 128)
+            .expect("Step5 layout must bind");
+        assert_eq!(binding.groups.len(), 3);
+        assert_eq!(binding.groups[0].kind, GroupRule::FullAttention);
+        assert_eq!(
+            binding.groups[1].kind,
+            GroupRule::SlidingWindow { window_tokens: 128 }
+        );
+        assert_eq!(
+            binding.groups[2].kind,
+            GroupRule::CompressedFullAttention {
+                tokens_per_state: 16
+            }
+        );
+
+        // Prompt of 257 tokens -> 4 blocks of 64 tokens = 256 reusable prefix tokens.
+        // Group 0 (FullAttention): blocks 0..4
+        // Group 1 (SWA, window=128 -> needs 2 trailing blocks): blocks 2..4
+        // Group 2 (Summary, tokens_per_state=16): blocks 0..4
+        let page = 64u32;
+        let hit = 256usize;
+        let tokens: Vec<u32> = (0..=hit as u32).collect();
+        let hashes: Vec<ExternalBlockHash> = binding
+            .keys
+            .generate_block_keys(&tokens[..hit])
+            .iter()
+            .map(|hash| ExternalBlockHash::Bytes(hash.to_vec()))
+            .collect();
+        let full_store = stored_block(hashes, tokens[..hit].to_vec(), page);
+
+        let mut g0 = full_store.clone();
+        g0.group_idx = Some(0);
+        g0.kv_cache_spec_kind = Some("full_attention".into());
+
+        let mut g1 = full_store.clone();
+        g1.group_idx = Some(1);
+        let first_swa = g1.block_hashes.len() - 2;
+        g1.parent_block_hash = Some(g1.block_hashes[first_swa - 1].clone());
+        g1.block_hashes = g1.block_hashes.split_off(first_swa);
+        g1.token_ids = g1.token_ids.split_off(first_swa * page as usize);
+        g1.kv_cache_spec_kind = Some("sliding_window".into());
+        g1.kv_cache_spec_sliding_window = Some(128);
+
+        let mut g2 = full_store;
+        g2.group_idx = Some(2);
+        g2.kv_cache_spec_kind = Some("full_attention".into());
+
+        binding.begin_empty(0);
+        binding
+            .apply_batch(
+                0,
+                &event_batch(vec![
+                    KVEvent::BlockStored(g0),
+                    KVEvent::BlockStored(g1),
+                    KVEvent::BlockStored(g2),
+                ]),
+            )
+            .expect("Step5 FullAttention + SWA + Summary events must ingest cleanly");
+        assert_eq!(binding.reusable_tokens(&tokens, usize::MAX), hit as u64);
+
+        // Missing tokens_per_state on summary role must be rejected.
+        layout.ranks[0].groups[2].tokens_per_state = None;
+        assert!(layout
+            .bind_worker_source(&source, "step5-pro", 128)
+            .is_err());
+    }
 }
