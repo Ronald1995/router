@@ -5,9 +5,9 @@
 /// All subsequent workers of the same model use the established policy.
 /// When the last worker of a model is removed, the policy mapping is cleaned up.
 use super::{
-    CacheAwareConfig, CacheAwarePolicy, ConsistentHashPolicy, CostParams, KvAffinityTable,
-    KvAwarePolicy, LeastLoadPolicy, LoadBalancingPolicy, PowerOfTwoPolicy, RandomPolicy,
-    RendezvousHashPolicy, RoundRobinPolicy, StickyLeastLoadedPolicy, TransferCredits,
+    CacheAwareConfig, CacheAwarePolicy, CellTopology, ConsistentHashPolicy, CostParams,
+    KvAffinityTable, KvAwarePolicy, LeastLoadPolicy, LoadBalancingPolicy, PowerOfTwoPolicy,
+    RandomPolicy, RendezvousHashPolicy, RoundRobinPolicy, StickyLeastLoadedPolicy, TransferCredits,
 };
 use crate::config::types::PolicyConfig;
 use std::collections::HashMap;
@@ -43,6 +43,9 @@ pub struct PolicyRegistry {
     /// Router-level Prefix-Home settings applied to `cache_aware` and `kv_aware` policies.
     prefix_home_tokens: usize,
     prefix_home_load_slack: usize,
+
+    /// Optional soft cell-affinity topology applied to `cache_aware` and `kv_aware` policies.
+    cell_topology: Arc<CellTopology>,
 }
 
 impl PolicyRegistry {
@@ -65,12 +68,30 @@ impl PolicyRegistry {
     }
 
     /// Create a policy registry with router-level KV-aware affinity TTL and
-    /// `cache_aware` Prefix-Home settings.
+    /// `cache_aware` / `kv_aware` Prefix-Home settings.
     pub fn new_with_config(
         default_policy_config: PolicyConfig,
         affinity_ttl: Option<Duration>,
         prefix_home_tokens: usize,
         prefix_home_load_slack: usize,
+    ) -> Self {
+        Self::new_with_topology(
+            default_policy_config,
+            affinity_ttl,
+            prefix_home_tokens,
+            prefix_home_load_slack,
+            Arc::new(CellTopology::default()),
+        )
+    }
+
+    /// Create a policy registry with router-level KV-aware affinity TTL,
+    /// Prefix-Home settings, and soft cell-affinity topology.
+    pub fn new_with_topology(
+        default_policy_config: PolicyConfig,
+        affinity_ttl: Option<Duration>,
+        prefix_home_tokens: usize,
+        prefix_home_load_slack: usize,
+        cell_topology: Arc<CellTopology>,
     ) -> Self {
         let kv_affinity_table = Arc::new(KvAffinityTable::with_ttl(affinity_ttl));
         let default_policy = Self::create_policy_from_config(
@@ -78,6 +99,7 @@ impl PolicyRegistry {
             &kv_affinity_table,
             prefix_home_tokens,
             prefix_home_load_slack,
+            Arc::clone(&cell_topology),
         );
 
         Self {
@@ -90,6 +112,7 @@ impl PolicyRegistry {
             session_affinity: Arc::new(crate::session_affinity::SessionAffinity::off()),
             prefix_home_tokens,
             prefix_home_load_slack,
+            cell_topology,
         }
     }
 
@@ -99,6 +122,10 @@ impl PolicyRegistry {
 
     pub fn prefix_home_load_slack(&self) -> usize {
         self.prefix_home_load_slack
+    }
+
+    pub fn cell_topology(&self) -> Arc<CellTopology> {
+        Arc::clone(&self.cell_topology)
     }
 
     /// Turn on the hard session pin. Each request checks its own model's
@@ -257,12 +284,14 @@ impl PolicyRegistry {
             "random" => Arc::new(RandomPolicy::new()),
             "cache_aware" => Arc::new(
                 CacheAwarePolicy::new()
-                    .with_prefix_home(self.prefix_home_tokens, self.prefix_home_load_slack),
+                    .with_prefix_home(self.prefix_home_tokens, self.prefix_home_load_slack)
+                    .with_cell_topology(Arc::clone(&self.cell_topology)),
             ),
             "kv_aware" => Arc::new(
                 KvAwarePolicy::default()
                     .with_shared_affinity(Arc::clone(&self.kv_affinity_table))
-                    .with_prefix_home(self.prefix_home_tokens, self.prefix_home_load_slack),
+                    .with_prefix_home(self.prefix_home_tokens, self.prefix_home_load_slack)
+                    .with_cell_topology(Arc::clone(&self.cell_topology)),
             ),
             "power_of_two" => Arc::new(PowerOfTwoPolicy::new()),
             "consistent_hash" => Arc::new(ConsistentHashPolicy::new()),
@@ -282,6 +311,7 @@ impl PolicyRegistry {
         kv_affinity_table: &Arc<KvAffinityTable>,
         prefix_home_tokens: usize,
         prefix_home_load_slack: usize,
+        cell_topology: Arc<CellTopology>,
     ) -> Arc<dyn LoadBalancingPolicy> {
         match config {
             PolicyConfig::RoundRobin => Arc::new(RoundRobinPolicy::new()),
@@ -302,7 +332,8 @@ impl PolicyRegistry {
                 };
                 Arc::new(
                     CacheAwarePolicy::with_config(cache_config)
-                        .with_prefix_home(prefix_home_tokens, prefix_home_load_slack),
+                        .with_prefix_home(prefix_home_tokens, prefix_home_load_slack)
+                        .with_cell_topology(cell_topology),
                 )
             }
             PolicyConfig::KvAware {
@@ -323,7 +354,8 @@ impl PolicyRegistry {
                     ..CostParams::default()
                 })
                 .with_shared_affinity(Arc::clone(kv_affinity_table))
-                .with_prefix_home(prefix_home_tokens, prefix_home_load_slack),
+                .with_prefix_home(prefix_home_tokens, prefix_home_load_slack)
+                .with_cell_topology(cell_topology),
             ),
             PolicyConfig::PowerOfTwo { .. } => Arc::new(PowerOfTwoPolicy::new()),
             PolicyConfig::ConsistentHash { .. } => Arc::new(ConsistentHashPolicy::new()),

@@ -17,7 +17,10 @@ use self::stage::{select_stage, select_stage_with_hint};
 use self::worker::with_sampled_load;
 use crate::core::Worker;
 use crate::kv_decision::{KvDecisionStage, KvDecisionTrace};
-use crate::policies::{kv_aware_ops, LoadBalancingPolicy, RequestHeaders};
+use crate::policies::{
+    kv_aware_ops, policy_cell_topology, policy_prefix_home_load_slack, LoadBalancingPolicy,
+    RequestHeaders,
+};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -136,6 +139,39 @@ pub(crate) fn select_pair(
     }
     if decode_indices.is_empty() {
         return None;
+    }
+    // Soft intra-cell P -> D affinity: when a cell topology is configured and
+    // the chosen Prefill belongs to a cell that has healthy Decode workers
+    // within load slack of the global Decode minimum, keep Decode inside the
+    // same cell; otherwise spill over across all eligible Decode workers.
+    if let Some(topology) = policy_cell_topology(prefill_policy)
+        .or_else(|| policy_cell_topology(decode_policy))
+        .filter(|topo| !topo.is_empty())
+    {
+        if let Some(prefill_cell) = topology.cell_of(prefill_workers[prefill.worker_index].as_ref())
+        {
+            let same_cell: Vec<usize> = decode_indices
+                .iter()
+                .copied()
+                .filter(|&d| topology.cell_of(decode_workers[d].as_ref()) == Some(prefill_cell))
+                .collect();
+            if !same_cell.is_empty() && same_cell.len() < decode_indices.len() {
+                let global_min = decode_indices
+                    .iter()
+                    .map(|&d| loads.sample(Stage::Decode, &decode_endpoints[d]).requests)
+                    .min()
+                    .unwrap_or(0);
+                let cell_min = same_cell
+                    .iter()
+                    .map(|&d| loads.sample(Stage::Decode, &decode_endpoints[d]).requests)
+                    .min()
+                    .unwrap_or(usize::MAX);
+                let slack = policy_prefix_home_load_slack(prefill_policy);
+                if cell_min <= global_min.saturating_add(slack) {
+                    decode_indices = same_cell;
+                }
+            }
+        }
     }
     let (decode, decode_receipt) = if bind_decode {
         select_stage(
@@ -966,5 +1002,232 @@ mod tests {
         .unwrap();
         assert_eq!(picked.prefill.worker_index, 2);
         assert!(picked.prefill_peer_hint.is_none());
+    }
+
+    #[test]
+    fn select_pair_enforces_soft_cell_affinity_and_cross_cell_spillover() {
+        use crate::policies::{CacheAwareConfig, CacheAwarePolicy, CellTopology, KvRequestTokens};
+        use std::collections::HashMap;
+
+        struct MapLoads {
+            loads: HashMap<(Stage, PdEndpoint), usize>,
+        }
+
+        impl PdReadLoad for MapLoads {
+            fn active_endpoints(&self) -> impl Iterator<Item = (Stage, &PdEndpoint)> {
+                std::iter::empty()
+            }
+
+            fn sample(&self, stage: Stage, endpoint: &PdEndpoint) -> StageLoad {
+                StageLoad {
+                    requests: self
+                        .loads
+                        .get(&(stage, endpoint.clone()))
+                        .copied()
+                        .unwrap_or(0),
+                    tokens: None,
+                }
+            }
+        }
+
+        let prefill = [
+            worker("http://c0-p0:8000"),
+            worker("http://c0-p1:8000"),
+            worker("http://c1-p0:8000"),
+            worker("http://c1-p1:8000"),
+        ];
+        let decode = [worker("http://c0-d0:8001"), worker("http://c1-d0:8001")];
+        let mut groups = HashMap::new();
+        groups.insert(
+            "cell0".to_owned(),
+            vec![
+                "http://c0-p0:8000".to_owned(),
+                "http://c0-p1:8000".to_owned(),
+                "http://c0-d0:8001".to_owned(),
+            ],
+        );
+        groups.insert(
+            "cell1".to_owned(),
+            vec![
+                "http://c1-p0:8000".to_owned(),
+                "http://c1-p1:8000".to_owned(),
+                "http://c1-d0:8001".to_owned(),
+            ],
+        );
+        let make_policy = |cross_cell_hint: bool| {
+            let topo = Arc::new(CellTopology::from_groups(&groups, cross_cell_hint));
+            CacheAwarePolicy::with_config(CacheAwareConfig {
+                cache_threshold: 0.9,
+                balance_abs_threshold: 32,
+                balance_rel_threshold: 4.0,
+                eviction_interval_secs: 0,
+                max_tree_size: 1000,
+            })
+            .with_prefix_home(4, 1)
+            .with_cell_topology(topo)
+        };
+        let prefill_policy = make_policy(false);
+        let decode_policy = LeastLoadPolicy::new();
+
+        let prompt = [100u32, 200, 300, 400, 1, 2];
+        let prepared = prefill_policy
+            .prepare_selection(
+                &prefill,
+                KvRequestTokens::Shared(Some(&prompt)),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let empty = MapLoads {
+            loads: HashMap::new(),
+        };
+        let context = PdRequestContext {
+            worker_pairs: None,
+            prefill_inputs: None,
+            model_id: None,
+            legacy_policy_input: None,
+            prefill_cache: Some(&prepared),
+            decode_cache: None,
+            headers: None,
+            affinity_key: None,
+            lora_name: None,
+            cache_salt: None,
+            prefill_pricing: None,
+            decode_pricing: None,
+            route: "/v1/completions",
+            probe: true,
+        };
+        let initial = select_pair(
+            &empty,
+            &prefill,
+            &decode,
+            &prefill_policy,
+            &decode_policy,
+            &context,
+            true,
+        )
+        .unwrap();
+        let home_p = initial.prefill.worker_index;
+        let home_cell = prefill_policy
+            .cell_topology()
+            .cell_of(prefill[home_p].as_ref())
+            .unwrap()
+            .to_owned();
+        let expected_local_d = decode
+            .iter()
+            .position(|d| {
+                prefill_policy.cell_topology().cell_of(d.as_ref()) == Some(home_cell.as_str())
+            })
+            .unwrap();
+        let remote_d = 1 - expected_local_d;
+        // Same-cell Decode is selected when idle (or within slack).
+        assert_eq!(initial.decode.worker_index, expected_local_d);
+        assert!(initial.prefill_peer_hint.is_none());
+
+        // Overload home Prefill AND local cell peer Prefill, and also overload local Decode.
+        // Prefill must spill to remote cell; with cross_cell_peer_l1_hint=false, hint is None.
+        let peer_p = (0..prefill.len())
+            .find(|&i| {
+                i != home_p
+                    && prefill_policy
+                        .cell_topology()
+                        .cell_of(prefill[i].as_ref())
+                        == Some(home_cell.as_str())
+            })
+            .unwrap();
+        let remote_p: Vec<usize> = (0..prefill.len())
+            .filter(|&i| {
+                prefill_policy
+                    .cell_topology()
+                    .cell_of(prefill[i].as_ref())
+                    != Some(home_cell.as_str())
+            })
+            .collect();
+        let mut overloaded = HashMap::new();
+        overloaded.insert(
+            (Stage::Prefill, PdEndpoint::for_worker(prefill[home_p].as_ref())),
+            4,
+        );
+        overloaded.insert(
+            (Stage::Prefill, PdEndpoint::for_worker(prefill[peer_p].as_ref())),
+            4,
+        );
+        overloaded.insert(
+            (
+                Stage::Prefill,
+                PdEndpoint::for_worker(prefill[remote_p[0]].as_ref()),
+            ),
+            1,
+        );
+        // Remote decode is idle, local decode is overloaded (3 > 0 + 1).
+        overloaded.insert(
+            (
+                Stage::Decode,
+                PdEndpoint::for_worker(decode[expected_local_d].as_ref()),
+            ),
+            3,
+        );
+        let loads = MapLoads { loads: overloaded };
+        let shed_prompt = [100u32, 200, 300, 400, 9, 10];
+        let prep_shed = prefill_policy
+            .prepare_selection(
+                &prefill,
+                KvRequestTokens::Shared(Some(&shed_prompt)),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let context_shed = PdRequestContext {
+            prefill_cache: Some(&prep_shed),
+            probe: false,
+            ..context
+        };
+        let spill_gated = select_pair(
+            &loads,
+            &prefill,
+            &decode,
+            &prefill_policy,
+            &decode_policy,
+            &context_shed,
+            true,
+        )
+        .unwrap();
+        assert_eq!(spill_gated.prefill.worker_index, remote_p[1]);
+        assert_eq!(spill_gated.decode.worker_index, remote_d);
+        assert!(spill_gated.prefill_peer_hint.is_none());
+
+        // With cross_cell_peer_l1_hint=true, cross-cell spillover emits the hint!
+        let cross_policy = make_policy(true);
+        let prep_cross = cross_policy
+            .prepare_selection(
+                &prefill,
+                KvRequestTokens::Shared(Some(&shed_prompt)),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let context_cross = PdRequestContext {
+            prefill_cache: Some(&prep_cross),
+            probe: false,
+            ..context
+        };
+        let spill_allowed = select_pair(
+            &loads,
+            &prefill,
+            &decode,
+            &cross_policy,
+            &decode_policy,
+            &context_cross,
+            true,
+        )
+        .unwrap();
+        assert_eq!(spill_allowed.prefill.worker_index, remote_p[1]);
+        assert_eq!(
+            spill_allowed.prefill_peer_hint.as_deref(),
+            Some(prefill[home_p].url())
+        );
     }
 }

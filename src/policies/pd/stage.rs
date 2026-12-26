@@ -104,6 +104,11 @@ pub(super) fn select_stage_with_hint(
             // decode session affinity must never filter or pin prefill.
             let costs_valid =
                 costs.len() == occupancy.len() && costs.iter().all(|cost| cost.is_finite());
+            let topology = kv.cell_topology();
+            let filter_hint = |picked_url: &str, raw_hint: Option<String>| match topology {
+                Some(topo) => topo.filter_peer_hint(picked_url, raw_hint),
+                None => raw_hint.filter(|hint| !hint.is_empty() && hint != picked_url),
+            };
             let selection = if !costs_valid {
                 None
             } else if max_credited == 0 && kv.prefix_home_tokens() > 0 {
@@ -118,19 +123,43 @@ pub(super) fn select_stage_with_hint(
                             context.cache_salt,
                         )
                     });
-                if let Some(home) = prefix_key.as_deref().and_then(|key| {
-                    crate::policies::rendezvous_hrw_position(
+                let all_positions: Vec<usize> = (0..projected.len()).collect();
+                let home_with_cell = prefix_key.as_deref().and_then(|key| match topology {
+                    Some(topo) => topo.two_level_prefix_home(&projected, &all_positions, key),
+                    None => crate::policies::rendezvous_hrw_position(
                         projected.iter().map(|worker| worker.url()),
                         key,
                     )
-                }) {
+                    .map(|pos| (pos, None)),
+                });
+                if let Some((home, cell_positions)) = home_with_cell {
                     let min_occupancy = occupancy.iter().copied().min().unwrap_or(0);
                     if occupancy[home] <= min_occupancy.saturating_add(kv.prefix_home_load_slack())
                     {
                         Some((home, None))
                     } else {
-                        kv.pick_prefill(&costs, &occupancy).map(|picked| {
-                            let hint = (picked != home).then(|| projected[home].url().to_owned());
+                        let intra_cell_pick = cell_positions.as_deref().and_then(|cell_pos| {
+                            let cell_min = cell_pos.iter().map(|&i| occupancy[i]).min()?;
+                            if cell_min <= min_occupancy.saturating_add(kv.prefix_home_load_slack())
+                            {
+                                let cell_costs: Vec<f64> =
+                                    cell_pos.iter().map(|&i| costs[i]).collect();
+                                let cell_occ: Vec<usize> =
+                                    cell_pos.iter().map(|&i| occupancy[i]).collect();
+                                kv.pick_prefill(&cell_costs, &cell_occ)
+                                    .map(|offset| cell_pos[offset])
+                            } else {
+                                None
+                            }
+                        });
+                        let picked = match intra_cell_pick {
+                            Some(pos) => Some(pos),
+                            None => kv.pick_prefill(&costs, &occupancy),
+                        };
+                        picked.map(|picked| {
+                            let raw_hint =
+                                (picked != home).then(|| projected[home].url().to_owned());
+                            let hint = filter_hint(projected[picked].url(), raw_hint);
                             (picked, hint)
                         })
                     }
@@ -140,19 +169,35 @@ pub(super) fn select_stage_with_hint(
                 }
             } else {
                 kv.pick_prefill(&costs, &occupancy).map(|picked| {
-                    let hint = if max_credited > 0 && credited_per_candidate[picked] < max_credited
-                    {
-                        (0..projected.len())
-                            .filter(|&i| i != picked && credited_per_candidate[i] == max_credited)
-                            .min_by(|&a, &b| {
-                                occupancy[a]
-                                    .cmp(&occupancy[b])
-                                    .then_with(|| projected[a].url().cmp(projected[b].url()))
-                            })
-                            .map(|owner| projected[owner].url().to_owned())
-                    } else {
-                        None
-                    };
+                    let raw_hint =
+                        if max_credited > 0 && credited_per_candidate[picked] < max_credited {
+                            let picked_cell = topology
+                                .and_then(|topo| topo.cell_of(projected[picked].as_ref()));
+                            (0..projected.len())
+                                .filter(|&i| i != picked && credited_per_candidate[i] == max_credited)
+                                .min_by(|&a, &b| {
+                                    let a_remote = u8::from(
+                                        picked_cell.is_some()
+                                            && topology.and_then(|topo| {
+                                                topo.cell_of(projected[a].as_ref())
+                                            }) != picked_cell,
+                                    );
+                                    let b_remote = u8::from(
+                                        picked_cell.is_some()
+                                            && topology.and_then(|topo| {
+                                                topo.cell_of(projected[b].as_ref())
+                                            }) != picked_cell,
+                                    );
+                                    a_remote
+                                        .cmp(&b_remote)
+                                        .then_with(|| occupancy[a].cmp(&occupancy[b]))
+                                        .then_with(|| projected[a].url().cmp(projected[b].url()))
+                                })
+                                .map(|owner| projected[owner].url().to_owned())
+                        } else {
+                            None
+                        };
+                    let hint = filter_hint(projected[picked].url(), raw_hint);
                     (picked, hint)
                 })
             };

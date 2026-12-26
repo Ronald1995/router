@@ -1,9 +1,9 @@
 //! Factory for creating load balancing policies
 
 use super::{
-    CacheAwareConfig, CacheAwarePolicy, ConsistentHashPolicy, CostParams, KvAffinityTable,
-    KvAwarePolicy, LeastLoadPolicy, LoadBalancingPolicy, PowerOfTwoPolicy, RandomPolicy,
-    RendezvousHashPolicy, RoundRobinPolicy, StickyLeastLoadedPolicy, TransferCredits,
+    CacheAwareConfig, CacheAwarePolicy, CellTopology, ConsistentHashPolicy, CostParams,
+    KvAffinityTable, KvAwarePolicy, LeastLoadPolicy, LoadBalancingPolicy, PowerOfTwoPolicy,
+    RandomPolicy, RendezvousHashPolicy, RoundRobinPolicy, StickyLeastLoadedPolicy, TransferCredits,
 };
 use crate::config::PolicyConfig;
 use std::sync::Arc;
@@ -39,6 +39,24 @@ impl PolicyFactory {
         prefix_home_tokens: usize,
         prefix_home_load_slack: usize,
     ) -> Arc<dyn LoadBalancingPolicy> {
+        Self::create_from_config_with_topology(
+            config,
+            kv_affinity_table,
+            prefix_home_tokens,
+            prefix_home_load_slack,
+            Arc::new(CellTopology::default()),
+        )
+    }
+
+    /// Create a policy from configuration, wiring router-level Prefix-Home and
+    /// soft cell-affinity topology into `CacheAwarePolicy` and `KvAwarePolicy`.
+    pub fn create_from_config_with_topology(
+        config: &PolicyConfig,
+        kv_affinity_table: Option<&Arc<KvAffinityTable>>,
+        prefix_home_tokens: usize,
+        prefix_home_load_slack: usize,
+        cell_topology: Arc<CellTopology>,
+    ) -> Arc<dyn LoadBalancingPolicy> {
         match config {
             PolicyConfig::Random => Arc::new(RandomPolicy::new()),
             PolicyConfig::RoundRobin => Arc::new(RoundRobinPolicy::new()),
@@ -59,7 +77,8 @@ impl PolicyFactory {
                 };
                 Arc::new(
                     CacheAwarePolicy::with_config(config)
-                        .with_prefix_home(prefix_home_tokens, prefix_home_load_slack),
+                        .with_prefix_home(prefix_home_tokens, prefix_home_load_slack)
+                        .with_cell_topology(cell_topology),
                 )
             }
             PolicyConfig::KvAware {
@@ -79,7 +98,8 @@ impl PolicyFactory {
                     },
                     ..CostParams::default()
                 })
-                .with_prefix_home(prefix_home_tokens, prefix_home_load_slack);
+                .with_prefix_home(prefix_home_tokens, prefix_home_load_slack)
+                .with_cell_topology(cell_topology);
                 if let Some(table) = kv_affinity_table {
                     policy = policy.with_shared_affinity(Arc::clone(table));
                 }

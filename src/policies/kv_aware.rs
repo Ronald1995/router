@@ -15,7 +15,9 @@ use parking_lot::Mutex;
 use rand::Rng;
 use sha2::{Digest as _, Sha256};
 
-use super::{get_healthy_worker_indices, pick_tied, LoadBalancingPolicy, RequestHeaders};
+use super::{
+    get_healthy_worker_indices, pick_tied, CellTopology, LoadBalancingPolicy, RequestHeaders,
+};
 use crate::core::Worker;
 use crate::kv_decision::{KvDecisionOutcome, KvDecisionReceipt, KvDecisionStage, KvDecisionTrace};
 use crate::kv_index::request_hash::ImagePrefix;
@@ -520,6 +522,10 @@ pub trait KvAwareOps: Send + Sync {
     /// Extra occupancy above pool minimum before Prefix-Home sheds cold-miss traffic.
     fn prefix_home_load_slack(&self) -> usize {
         crate::config::DEFAULT_PREFIX_HOME_LOAD_SLACK
+    }
+    /// Soft cell-affinity topology for two-level Rendezvous and cross-cell hint gating.
+    fn cell_topology(&self) -> Option<&CellTopology> {
+        None
     }
     fn register_worker(
         &self,
@@ -1797,6 +1803,8 @@ pub struct KvAwarePolicy {
     prefix_home_tokens: usize,
     /// Extra occupancy above pool minimum before Prefix-Home sheds cold-miss traffic.
     prefix_home_load_slack: usize,
+    /// Optional soft cell-affinity topology for two-level Rendezvous and hint gating.
+    cell_topology: Arc<CellTopology>,
 }
 
 impl std::fmt::Debug for KvAwarePolicy {
@@ -2049,12 +2057,23 @@ impl KvAwarePolicy {
         self
     }
 
+    /// Attach a soft cell-affinity topology for two-level Rendezvous placement
+    /// and cross-cell `X-Peer-L1-Hint` gating.
+    pub fn with_cell_topology(mut self, cell_topology: Arc<CellTopology>) -> Self {
+        self.cell_topology = cell_topology;
+        self
+    }
+
     pub fn prefix_home_tokens(&self) -> usize {
         self.prefix_home_tokens
     }
 
     pub fn prefix_home_load_slack(&self) -> usize {
         self.prefix_home_load_slack
+    }
+
+    pub fn cell_topology(&self) -> &CellTopology {
+        &self.cell_topology
     }
 
     pub fn with_components(
@@ -2080,6 +2099,7 @@ impl KvAwarePolicy {
             completion_history: history::Store::default(),
             prefix_home_tokens: 0,
             prefix_home_load_slack: crate::config::DEFAULT_PREFIX_HOME_LOAD_SLACK,
+            cell_topology: Arc::new(CellTopology::default()),
         }
     }
 
@@ -2768,16 +2788,25 @@ impl KvAwarePolicy {
                                     cache_salt,
                                 )
                             });
-                        let home_pos = prefix_key.as_deref().and_then(|key| {
-                            super::rendezvous_hrw_position(
-                                eligible_positions
-                                    .iter()
-                                    .map(|&pos| workers[plan.healthy[pos]].url()),
-                                key,
-                            )
-                            .map(|offset| eligible_positions[offset])
+                        let eligible_worker_indices: Vec<usize> = eligible_positions
+                            .iter()
+                            .map(|&pos| plan.healthy[pos])
+                            .collect();
+                        let home_with_cell = prefix_key.as_deref().and_then(|key| {
+                            self.cell_topology
+                                .two_level_prefix_home(workers, &eligible_worker_indices, key)
+                                .map(|(offset, cell_offsets)| {
+                                    let home = eligible_positions[offset];
+                                    let cell_positions = cell_offsets.map(|offsets| {
+                                        offsets
+                                            .into_iter()
+                                            .map(|off| eligible_positions[off])
+                                            .collect::<Vec<_>>()
+                                    });
+                                    (home, cell_positions)
+                                })
                         });
-                        if let Some(home) = home_pos {
+                        if let Some((home, cell_positions)) = home_with_cell {
                             let min_occ = eligible_positions
                                 .iter()
                                 .map(|&pos| components[pos].batchsize)
@@ -2788,24 +2817,40 @@ impl KvAwarePolicy {
                             {
                                 (home, None, None)
                             } else {
+                                let intra_cell = cell_positions.filter(|cell_pos| {
+                                    cell_pos
+                                        .iter()
+                                        .map(|&pos| components[pos].batchsize)
+                                        .min()
+                                        .is_some_and(|cell_min| {
+                                            cell_min
+                                                <= min_occ
+                                                    .saturating_add(self.prefix_home_load_slack)
+                                        })
+                                });
+                                let pick_subset = intra_cell.as_deref().or(eligible.as_deref());
                                 let mut position = self.pick_position(
                                     plan.has_tokens,
                                     &costs,
                                     &components,
-                                    eligible.as_deref(),
+                                    pick_subset,
                                 )?;
                                 if let Some(hints) = &mut hints {
                                     (position, history_pins) = hints.refine(
                                         position,
-                                        eligible.as_deref(),
+                                        pick_subset,
                                         &costs,
                                         &components,
                                         &candidates,
                                         &plan,
                                     );
                                 }
-                                let hint = (position != home)
+                                let raw_hint = (position != home)
                                     .then(|| workers[plan.healthy[home]].url().to_owned());
+                                let hint = self.cell_topology.filter_peer_hint(
+                                    workers[plan.healthy[position]].url(),
+                                    raw_hint,
+                                );
                                 (position, None, hint)
                             }
                         } else {
@@ -2844,9 +2889,12 @@ impl KvAwarePolicy {
                                 &plan,
                             );
                         }
-                        let hint = if max_credited > 0
+                        let raw_hint = if max_credited > 0
                             && credited_per_candidate[position] < max_credited
                         {
+                            let picked_cell = self
+                                .cell_topology
+                                .cell_of(workers[plan.healthy[position]].as_ref());
                             eligible_positions
                                 .iter()
                                 .copied()
@@ -2854,9 +2902,25 @@ impl KvAwarePolicy {
                                     i != position && credited_per_candidate[i] == max_credited
                                 })
                                 .min_by(|&a, &b| {
-                                    components[a]
-                                        .batchsize
-                                        .cmp(&components[b].batchsize)
+                                    let a_remote = u8::from(
+                                        picked_cell.is_some()
+                                            && self
+                                                .cell_topology
+                                                .cell_of(workers[plan.healthy[a]].as_ref())
+                                                != picked_cell,
+                                    );
+                                    let b_remote = u8::from(
+                                        picked_cell.is_some()
+                                            && self
+                                                .cell_topology
+                                                .cell_of(workers[plan.healthy[b]].as_ref())
+                                                != picked_cell,
+                                    );
+                                    a_remote
+                                        .cmp(&b_remote)
+                                        .then_with(|| {
+                                            components[a].batchsize.cmp(&components[b].batchsize)
+                                        })
                                         .then_with(|| {
                                             workers[plan.healthy[a]]
                                                 .url()
@@ -2867,6 +2931,9 @@ impl KvAwarePolicy {
                         } else {
                             None
                         };
+                        let hint = self
+                            .cell_topology
+                            .filter_peer_hint(workers[plan.healthy[position]].url(), raw_hint);
                         (position, None, hint)
                     }
                 }
@@ -3820,6 +3887,10 @@ impl KvAwareOps for KvAwarePolicy {
 
     fn prefix_home_load_slack(&self) -> usize {
         self.prefix_home_load_slack
+    }
+
+    fn cell_topology(&self) -> Option<&CellTopology> {
+        Some(&self.cell_topology)
     }
 
     fn select_decode(

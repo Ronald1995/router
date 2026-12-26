@@ -9,6 +9,7 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 mod cache_aware;
+mod cell;
 mod consistent_hash;
 mod factory;
 mod kv_aware;
@@ -25,6 +26,7 @@ mod sticky_least_loaded;
 pub(crate) use cache_aware::cache_aware_policy;
 pub use cache_aware::PreparedCacheSelection;
 pub use cache_aware::{CacheAwareCandidate, CacheAwarePlacement, CacheAwarePolicy};
+pub use cell::CellTopology;
 pub use consistent_hash::ConsistentHashPolicy;
 pub use consistent_hash::VIRTUAL_NODES_PER_WORKER;
 pub use factory::PolicyFactory;
@@ -304,6 +306,28 @@ pub(crate) fn normalize_model_key(model_id: &str) -> &str {
     } else {
         model_id
     }
+}
+
+/// Return the cell topology attached to a policy, if any.
+pub(crate) fn policy_cell_topology(policy: &dyn LoadBalancingPolicy) -> Option<&CellTopology> {
+    if let Some(cache) = cache_aware_policy(policy) {
+        return Some(cache.cell_topology());
+    }
+    if let Some(kv) = kv_aware::kv_aware_policy(policy) {
+        return Some(kv.cell_topology());
+    }
+    None
+}
+
+/// Return the Prefix-Home load slack attached to a policy, or the default slack.
+pub(crate) fn policy_prefix_home_load_slack(policy: &dyn LoadBalancingPolicy) -> usize {
+    if let Some(cache) = cache_aware_policy(policy) {
+        return cache.prefix_home_load_slack();
+    }
+    if let Some(kv) = kv_aware::kv_aware_policy(policy) {
+        return kv.prefix_home_load_slack();
+    }
+    crate::config::DEFAULT_PREFIX_HOME_LOAD_SLACK
 }
 
 /// Build the identity scope prefix shared by `cache_aware` and `kv_aware`

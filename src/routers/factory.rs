@@ -89,17 +89,20 @@ impl RouterFactory {
         let kv_affinity_table = ctx.policy_registry.kv_affinity_table();
         let prefix_home_tokens = ctx.policy_registry.prefix_home_tokens();
         let prefix_home_load_slack = ctx.policy_registry.prefix_home_load_slack();
-        let prefill_policy = PolicyFactory::create_from_config_with_prefix_home(
+        let cell_topology = ctx.policy_registry.cell_topology();
+        let prefill_policy = PolicyFactory::create_from_config_with_topology(
             prefill_policy_config.unwrap_or(main_policy_config),
             Some(&kv_affinity_table),
             prefix_home_tokens,
             prefix_home_load_slack,
+            Arc::clone(&cell_topology),
         );
-        let decode_policy = PolicyFactory::create_from_config_with_prefix_home(
+        let decode_policy = PolicyFactory::create_from_config_with_topology(
             decode_policy_config.unwrap_or(main_policy_config),
             Some(&kv_affinity_table),
             prefix_home_tokens,
             prefix_home_load_slack,
+            cell_topology,
         );
 
         // Set the prefill and decode policies in the registry

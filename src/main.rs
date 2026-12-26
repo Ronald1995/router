@@ -229,10 +229,24 @@ struct CliArgs {
     #[arg(long, default_value_t = 4)]
     prefix_home_load_slack: usize,
 
-    /// Emit X-Peer-L1-Hint on PD prefill HTTP requests when load shedding
-    /// overrides a warm cache or Prefix-Home owner.
+    /// Emit X-Peer-L1-Hint on PD prefill and Regular HTTP requests when load
+    /// shedding overrides a warm cache or Prefix-Home owner.
     #[arg(long, default_value_t = false)]
     enable_peer_l1_hint: bool,
+
+    /// Soft cell-affinity group mapping a cell ID to one or more worker URLs
+    /// for two-level Rendezvous placement; repeat per cell.
+    #[arg(
+        long = "cell-group",
+        action = ArgAction::Append,
+        value_name = "CELL_ID=URL[,URL...]"
+    )]
+    cell_group: Vec<String>,
+
+    /// Allow emitting X-Peer-L1-Hint across cell boundaries on cross-cell
+    /// spillover (default: false, intra-cell hints only).
+    #[arg(long, default_value_t = false)]
+    cross_cell_peer_l1_hint: bool,
 
     /// Pin a session to the worker that served it. `off` leaves every current
     /// launch line unchanged. `hard` never moves a pin because of load.
@@ -784,6 +798,8 @@ impl CliArgs {
             prefix_home_tokens: self.prefix_home_tokens,
             prefix_home_load_slack: self.prefix_home_load_slack,
             enable_peer_l1_hint: self.enable_peer_l1_hint,
+            cell_groups: vllm_router_rs::config::parse_cell_groups(&self.cell_group)?,
+            cross_cell_peer_l1_hint: self.cross_cell_peer_l1_hint,
             session_affinity: match self.session_affinity.as_str() {
                 "hard" => vllm_router_rs::config::SessionAffinityMode::Hard,
                 _ => vllm_router_rs::config::SessionAffinityMode::Off,
@@ -1099,6 +1115,37 @@ mod tests {
         assert_eq!(enabled_config.prefix_home_tokens, 64);
         assert_eq!(enabled_config.prefix_home_load_slack, 2);
         assert!(enabled_config.enable_peer_l1_hint);
+        assert!(default_config.cell_groups.is_empty());
+        assert!(!default_config.cross_cell_peer_l1_hint);
+
+        let cell_config = CliArgs::try_parse_from([
+            "vllm-router",
+            "--policy",
+            "cache_aware",
+            "--worker-urls",
+            "http://127.0.0.1:8000",
+            "--cell-group",
+            "cell0=http://127.0.0.1:8000,http://127.0.0.1:8001",
+            "--cell-group",
+            "cell1=http://127.0.0.1:8002",
+            "--cross-cell-peer-l1-hint",
+        ])
+        .unwrap()
+        .to_router_config(vec![])
+        .unwrap();
+        assert_eq!(cell_config.cell_groups.len(), 2);
+        assert_eq!(
+            cell_config.cell_groups["cell0"],
+            vec![
+                "http://127.0.0.1:8000".to_owned(),
+                "http://127.0.0.1:8001".to_owned(),
+            ]
+        );
+        assert_eq!(
+            cell_config.cell_groups["cell1"],
+            vec!["http://127.0.0.1:8002".to_owned()]
+        );
+        assert!(cell_config.cross_cell_peer_l1_hint);
     }
 
     #[test]

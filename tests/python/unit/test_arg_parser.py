@@ -48,7 +48,9 @@ class TestListenBacklogArg:
         assert backlog > names.index("max_concurrent_requests")
         assert backlog > names.index("prefix_preparation_timeout_ms")
         assert (
-            names.index("enable_peer_l1_hint")
+            names.index("cross_cell_peer_l1_hint")
+            > names.index("cell_group")
+            > names.index("enable_peer_l1_hint")
             > names.index("prefix_home_load_slack")
             > names.index("prefix_home_tokens")
             > names.index("kv_aware_completion_history")
@@ -276,7 +278,9 @@ class TestSessionAffinityArgs:
         # New options are appended, so existing positional callers keep working.
         assert names.index("listen_backlog") > events_at
         assert (
-            names.index("enable_peer_l1_hint")
+            names.index("cross_cell_peer_l1_hint")
+            > names.index("cell_group")
+            > names.index("enable_peer_l1_hint")
             > names.index("prefix_home_load_slack")
             > names.index("prefix_home_tokens")
             > names.index("kv_aware_completion_history")
@@ -296,6 +300,8 @@ class TestSessionAffinityArgs:
         assert signature.parameters["prefix_home_tokens"].default == 0
         assert signature.parameters["prefix_home_load_slack"].default == 4
         assert signature.parameters["enable_peer_l1_hint"].default is False
+        assert signature.parameters["cell_group"].default == []
+        assert signature.parameters["cross_cell_peer_l1_hint"].default is False
 
         from vllm_router_rs import PolicyType
 
@@ -904,6 +910,56 @@ class TestParseRouterArgs:
             RouterArgs(prefix_home_tokens=-1)._validate_router_args()
         with pytest.raises(ValueError, match="prefix_home_load_slack"):
             RouterArgs(prefix_home_load_slack=-1)._validate_router_args()
+
+    @pytest.mark.parametrize("use_prefix", [False, True])
+    def test_cell_group_and_cross_cell_peer_l1_hint_cli_options(self, use_prefix):
+        defaults = parse_router_args([])
+        assert defaults.cell_group == []
+        assert defaults.cross_cell_peer_l1_hint is False
+
+        prefix = "router-" if use_prefix else ""
+        parser = argparse.ArgumentParser()
+        RouterArgs.add_cli_args(parser, use_router_prefix=use_prefix)
+        namespace = parser.parse_args(
+            [
+                f"--{prefix}cell-group",
+                "cell0=http://p0:8000,http://p1:8000",
+                f"--{prefix}cell-group",
+                "cell1=http://p2:8000",
+                f"--{prefix}cross-cell-peer-l1-hint",
+            ]
+        )
+        args = RouterArgs.from_cli_args(namespace, use_router_prefix=use_prefix)
+        args._validate_router_args()
+        assert args.cell_group == [
+            "cell0=http://p0:8000,http://p1:8000",
+            "cell1=http://p2:8000",
+        ]
+        assert args.cross_cell_peer_l1_hint is True
+
+        with patch("vllm_router.router._Router") as native_router:
+            Router.from_args(args)
+        kwargs = native_router.call_args.kwargs
+        assert kwargs["cell_group"] == [
+            "cell0=http://p0:8000,http://p1:8000",
+            "cell1=http://p2:8000",
+        ]
+        assert kwargs["cross_cell_peer_l1_hint"] is True
+
+    @pytest.mark.parametrize(
+        "bad_specs",
+        [
+            ["no_equals"],
+            ["=http://p0:8000"],
+            ["cell0="],
+            ["cell0=http://p0:8000,"],
+            ["cell0=ftp://p0:8000"],
+            ["cell0=http://p0:8000", "cell1=http://p0:8000"],
+        ],
+    )
+    def test_cell_group_rejects_invalid_specs(self, bad_specs):
+        with pytest.raises(ValueError):
+            RouterArgs(cell_group=bad_specs)._validate_router_args()
 
     def test_parse_program_scheduling_json(self):
         """Keep the opt-in scheduler configuration opaque until Rust validation."""

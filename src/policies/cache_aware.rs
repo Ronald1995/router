@@ -63,8 +63,8 @@
 */
 
 use super::{
-    get_healthy_worker_indices, pick_tied, CacheAwareConfig, KvRequestTokens, LoadBalancingPolicy,
-    RequestHeaders, SelectionContext, WorkerTokenInputs,
+    get_healthy_worker_indices, pick_tied, CacheAwareConfig, CellTopology, KvRequestTokens,
+    LoadBalancingPolicy, RequestHeaders, SelectionContext, WorkerTokenInputs,
 };
 use crate::core::{Worker, WorkerLoadGuard};
 use crate::metrics::RouterMetrics;
@@ -110,6 +110,7 @@ pub struct CacheAwarePolicy {
     config: CacheAwareConfig,
     prefix_home_tokens: usize,
     prefix_home_load_slack: usize,
+    cell_topology: Arc<CellTopology>,
     trees: Arc<DashMap<String, Arc<Tree>>>, // model_id -> Arc<Tree>
     eviction_handle: Option<thread::JoinHandle<()>>,
 }
@@ -153,6 +154,7 @@ impl CacheAwarePolicy {
             config,
             prefix_home_tokens: 0,
             prefix_home_load_slack: crate::config::DEFAULT_PREFIX_HOME_LOAD_SLACK,
+            cell_topology: Arc::new(CellTopology::default()),
             trees,
             eviction_handle,
         }
@@ -171,12 +173,23 @@ impl CacheAwarePolicy {
         self
     }
 
+    /// Attach a soft cell-affinity topology for two-level Rendezvous placement
+    /// and cross-cell `X-Peer-L1-Hint` gating.
+    pub fn with_cell_topology(mut self, cell_topology: Arc<CellTopology>) -> Self {
+        self.cell_topology = cell_topology;
+        self
+    }
+
     pub fn prefix_home_tokens(&self) -> usize {
         self.prefix_home_tokens
     }
 
     pub fn prefix_home_load_slack(&self) -> usize {
         self.prefix_home_load_slack
+    }
+
+    pub fn cell_topology(&self) -> &CellTopology {
+        &self.cell_topology
     }
 
     /// Select by the product of text-prefix affinity and current KV headroom.
@@ -456,26 +469,13 @@ impl CacheAwarePolicy {
         &content.as_bytes()[..byte_end]
     }
 
-    /// Highest Random Weight (Rendezvous) hashing over the healthy candidate
-    /// pool. Order-independent and remaps only ~1/N prefixes on membership change.
-    fn rendezvous_home(
-        workers: &[Arc<dyn Worker>],
-        healthy: &[usize],
-        prefix_key: &[u8],
-    ) -> Option<usize> {
-        super::rendezvous_hrw_position(
-            healthy.iter().map(|&worker_idx| workers[worker_idx].url()),
-            prefix_key,
-        )
-    }
-
-    fn prefix_home_owner(
+    fn prefix_home_owner_with_cell(
         &self,
         workers: &[Arc<dyn Worker>],
         healthy: &[usize],
         matches: &[&(Vec<Arc<str>>, f64)],
         scope_prefix_len: usize,
-    ) -> Option<usize> {
+    ) -> Option<(usize, Option<Vec<usize>>)> {
         if self.prefix_home_tokens == 0 || healthy.is_empty() {
             return None;
         }
@@ -484,7 +484,8 @@ impl CacheAwarePolicy {
         if prefix.is_empty() {
             return None;
         }
-        Self::rendezvous_home(workers, healthy, prefix)
+        self.cell_topology
+            .two_level_prefix_home(workers, healthy, prefix)
     }
 
     fn pick_best_rate_owner(
@@ -507,6 +508,22 @@ impl CacheAwarePolicy {
             })
     }
 
+    fn pick_best_rate_owner_any(
+        workers: &[Arc<dyn Worker>],
+        healthy: &[usize],
+        matches: &[&(Vec<Arc<str>>, f64)],
+        best_rate: f64,
+    ) -> Option<usize> {
+        (0..healthy.len())
+            .filter(|&i| matches[i].1 == best_rate)
+            .min_by(|&a, &b| {
+                workers[healthy[a]]
+                    .load()
+                    .cmp(&workers[healthy[b]].load())
+                    .then_with(|| workers[healthy[a]].url().cmp(workers[healthy[b]].url()))
+            })
+    }
+
     fn select_text_prefix_home(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -520,7 +537,9 @@ impl CacheAwarePolicy {
         if prefix.is_empty() {
             return None;
         }
-        let home_pos = Self::rendezvous_home(workers, healthy, prefix)?;
+        let (home_pos, _) = self
+            .cell_topology
+            .two_level_prefix_home(workers, healthy, prefix)?;
         let (min_load, _) = self.load_range(workers, healthy);
         let home_idx = healthy[home_pos];
         if workers[home_idx].load() <= min_load.saturating_add(self.prefix_home_load_slack) {
@@ -582,17 +601,56 @@ impl CacheAwarePolicy {
         let use_prefix = !imbalanced && has_cache_hit;
 
         let (position, peer_hint, outcome) = if imbalanced {
-            let position = Self::pick_least_loaded(
-                (0..healthy.len()).map(|i| (i, workers[healthy[i]].load())),
-            )?;
-            let peer_hint = if has_cache_hit {
+            let (home_owner, owner_cell_positions) = if has_cache_hit {
+                let owner = Self::pick_best_rate_owner_any(workers, &healthy, &matches, best_rate);
+                let cell_pos = owner.and_then(|pos| {
+                    let cell = self.cell_topology.cell_of(workers[healthy[pos]].as_ref())?;
+                    Some(self.cell_topology.cell_positions(workers, &healthy, cell))
+                });
+                (owner, cell_pos)
+            } else {
+                match self.prefix_home_owner_with_cell(
+                    workers,
+                    &healthy,
+                    &matches,
+                    prepared.scope_prefix_len,
+                ) {
+                    Some((home_pos, cell_pos)) => (Some(home_pos), cell_pos),
+                    None => (None, None),
+                }
+            };
+            // Prefer shedding within the owner's cell when an intra-cell peer
+            // is within load-balance thresholds; spill over globally otherwise.
+            let intra_cell_pos = owner_cell_positions.as_deref().and_then(|cell_pos| {
+                let cell_min = cell_pos
+                    .iter()
+                    .map(|&i| workers[healthy[i]].load())
+                    .min()?;
+                if !self.is_imbalanced(min_load, cell_min) {
+                    Self::pick_least_loaded(
+                        cell_pos.iter().map(|&i| (i, workers[healthy[i]].load())),
+                    )
+                } else {
+                    None
+                }
+            });
+            let position = match intra_cell_pos {
+                Some(pos) => pos,
+                None => Self::pick_least_loaded(
+                    (0..healthy.len()).map(|i| (i, workers[healthy[i]].load())),
+                )?,
+            };
+            let raw_hint = if has_cache_hit {
                 Self::pick_best_rate_owner(workers, &healthy, &matches, best_rate, position)
                     .map(|owner_pos| workers[healthy[owner_pos]].url().to_owned())
             } else {
-                self.prefix_home_owner(workers, &healthy, &matches, prepared.scope_prefix_len)
+                home_owner
                     .filter(|&home_pos| home_pos != position)
                     .map(|home_pos| workers[healthy[home_pos]].url().to_owned())
             };
+            let peer_hint = self
+                .cell_topology
+                .filter_peer_hint(workers[healthy[position]].url(), raw_hint);
             (position, peer_hint, "load_imbalance")
         } else if use_prefix {
             let position = Self::pick_least_loaded(
@@ -601,18 +659,42 @@ impl CacheAwarePolicy {
                     .map(|i| (i, workers[healthy[i]].load())),
             )?;
             (position, None, "prefix_hit")
-        } else if let Some(home_pos) =
-            self.prefix_home_owner(workers, &healthy, &matches, prepared.scope_prefix_len)
-        {
+        } else if let Some((home_pos, home_cell_positions)) = self.prefix_home_owner_with_cell(
+            workers,
+            &healthy,
+            &matches,
+            prepared.scope_prefix_len,
+        ) {
             let home_load = workers[healthy[home_pos]].load();
             if home_load <= min_load.saturating_add(self.prefix_home_load_slack) {
                 (home_pos, None, "prefix_home")
             } else {
-                let position = Self::pick_least_loaded(
-                    (0..healthy.len()).map(|i| (i, workers[healthy[i]].load())),
-                )?;
-                let peer_hint = (position != home_pos)
-                    .then(|| workers[healthy[home_pos]].url().to_owned());
+                // First try intra-cell shedding; if the entire home cell is
+                // overloaded, spill over to the least-loaded healthy worker.
+                let intra_cell_pos = home_cell_positions.as_deref().and_then(|cell_pos| {
+                    let cell_min = cell_pos
+                        .iter()
+                        .map(|&i| workers[healthy[i]].load())
+                        .min()?;
+                    if cell_min <= min_load.saturating_add(self.prefix_home_load_slack) {
+                        Self::pick_least_loaded(
+                            cell_pos.iter().map(|&i| (i, workers[healthy[i]].load())),
+                        )
+                    } else {
+                        None
+                    }
+                });
+                let position = match intra_cell_pos {
+                    Some(pos) => pos,
+                    None => Self::pick_least_loaded(
+                        (0..healthy.len()).map(|i| (i, workers[healthy[i]].load())),
+                    )?,
+                };
+                let raw_hint =
+                    (position != home_pos).then(|| workers[healthy[home_pos]].url().to_owned());
+                let peer_hint = self
+                    .cell_topology
+                    .filter_peer_hint(workers[healthy[position]].url(), raw_hint);
                 (position, peer_hint, "prefix_home_overload")
             }
         } else {
@@ -2163,5 +2245,138 @@ mod tests {
             .select_worker(&workers, Some("shared system prefix gamma"))
             .unwrap();
         assert_ne!(shed, home);
+    }
+
+    #[test]
+    fn soft_cell_affinity_prefers_intra_cell_shedding_and_gates_cross_cell_hint() {
+        let mut groups = HashMap::new();
+        groups.insert(
+            "cell0".to_owned(),
+            vec!["http://w0:8000".to_owned(), "http://w1:8000".to_owned()],
+        );
+        groups.insert(
+            "cell1".to_owned(),
+            vec!["http://w2:8000".to_owned(), "http://w3:8000".to_owned()],
+        );
+        let workers: Vec<Arc<dyn Worker>> = (0..4)
+            .map(|i| {
+                Arc::new(BasicWorker::new(
+                    format!("http://w{i}:8000"),
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+        let make_policy = |cross_cell_hint: bool| {
+            let topo = Arc::new(CellTopology::from_groups(&groups, cross_cell_hint));
+            let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+                cache_threshold: 0.9,
+                balance_abs_threshold: 32,
+                balance_rel_threshold: 4.0,
+                eviction_interval_secs: 0,
+                max_tree_size: 1000,
+            })
+            .with_prefix_home(4, 2)
+            .with_cell_topology(topo);
+            policy.init_workers(&workers);
+            policy
+        };
+
+        let policy_intra = make_policy(false);
+        let prompt = [42u32, 43, 44, 45, 1, 2, 3, 4];
+        let prepared = policy_intra
+            .prepare_selection(
+                &workers,
+                KvRequestTokens::Shared(Some(&prompt)),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let (home, hint) = policy_intra
+            .select_prepared_with_hint(&workers, Some(&prepared), "prefill", true)
+            .unwrap();
+        assert!(hint.is_none());
+
+        let home_cell = policy_intra
+            .cell_topology()
+            .cell_of(workers[home].as_ref())
+            .unwrap()
+            .to_owned();
+        let peer_in_cell = (0..workers.len())
+            .find(|&i| {
+                i != home
+                    && policy_intra.cell_topology().cell_of(workers[i].as_ref())
+                        == Some(home_cell.as_str())
+            })
+            .unwrap();
+        let remote_workers: Vec<usize> = (0..workers.len())
+            .filter(|&i| {
+                policy_intra.cell_topology().cell_of(workers[i].as_ref())
+                    != Some(home_cell.as_str())
+            })
+            .collect();
+
+        // 1. Overload home (load=4 > 0+2), keep intra-cell peer lightly loaded (load=1 <= 0+2)
+        // while remote workers are completely idle (load=0).
+        // Soft cell affinity must shed to peer_in_cell (NOT remote!) and emit intra-cell hint.
+        for _ in 0..4 {
+            workers[home].increment_load();
+        }
+        workers[peer_in_cell].increment_load();
+        let shed_prompt_1 = [42u32, 43, 44, 45, 9, 8, 7, 6];
+        let prep_1 = policy_intra
+            .prepare_selection(
+                &workers,
+                KvRequestTokens::Shared(Some(&shed_prompt_1)),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let (picked_intra, hint_intra) = policy_intra
+            .select_prepared_with_hint(&workers, Some(&prep_1), "prefill", false)
+            .unwrap();
+        assert_eq!(picked_intra, peer_in_cell);
+        assert_eq!(hint_intra.as_deref(), Some(workers[home].url()));
+
+        // 2. Now overload the ENTIRE home cell (peer_in_cell load=4 > 0+2 as well).
+        // Must spill over to a remote cell worker; with cross_cell_peer_l1_hint=false,
+        // hint must be suppressed (None).
+        for _ in 0..3 {
+            workers[peer_in_cell].increment_load();
+        }
+        workers[remote_workers[0]].increment_load(); // remote_workers[1] is uniquely least-loaded (0)
+        let shed_prompt_2 = [42u32, 43, 44, 45, 19, 18, 17, 16];
+        let prep_2 = policy_intra
+            .prepare_selection(
+                &workers,
+                KvRequestTokens::Shared(Some(&shed_prompt_2)),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let (picked_spill_gated, hint_spill_gated) = policy_intra
+            .select_prepared_with_hint(&workers, Some(&prep_2), "prefill", false)
+            .unwrap();
+        assert_eq!(picked_spill_gated, remote_workers[1]);
+        assert!(hint_spill_gated.is_none());
+
+        // 3. Same cross-cell spillover with cross_cell_peer_l1_hint=true emits the hint!
+        let policy_cross = make_policy(true);
+        let prep_3 = policy_cross
+            .prepare_selection(
+                &workers,
+                KvRequestTokens::Shared(Some(&shed_prompt_2)),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let (picked_spill_allowed, hint_spill_allowed) = policy_cross
+            .select_prepared_with_hint(&workers, Some(&prep_3), "prefill", false)
+            .unwrap();
+        assert_eq!(picked_spill_allowed, remote_workers[1]);
+        assert_eq!(hint_spill_allowed.as_deref(), Some(workers[home].url()));
     }
 }

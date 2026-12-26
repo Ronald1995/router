@@ -1197,6 +1197,8 @@ mod test_pd_routing {
                 prefix_home_tokens: 0,
                 prefix_home_load_slack: vllm_router_rs::config::DEFAULT_PREFIX_HOME_LOAD_SLACK,
                 enable_peer_l1_hint: false,
+                cell_groups: Default::default(),
+                cross_cell_peer_l1_hint: false,
                 session_affinity: vllm_router_rs::config::SessionAffinityMode::Off,
                 session_affinity_ttl_secs: 7200,
                 prefix_preparation_timeout_ms: 1000,
