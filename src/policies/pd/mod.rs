@@ -1182,7 +1182,7 @@ mod tests {
         let context_shed = PdRequestContext {
             prefill_cache: Some(&prep_shed),
             probe: false,
-            ..context
+            ..context.clone()
         };
         let spill_gated = select_pair(
             &loads,

@@ -974,6 +974,7 @@ pub struct KvSelectionReceipt {
     pub slot: Option<KvRequestSlot>,
 }
 
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
 type HistoryKvSelection = (
     KvSelectionReceipt,
     Option<KvRoutePrediction>,
@@ -1026,6 +1027,7 @@ pub(crate) fn select_with_kv_observation(
         .map(|(receipt, prediction, _, trace, _)| (receipt, prediction, trace))
 }
 
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
 pub(crate) fn select_with_kv_observation_and_history(
     policy: &dyn LoadBalancingPolicy,
     workers: &[Arc<dyn Worker>],

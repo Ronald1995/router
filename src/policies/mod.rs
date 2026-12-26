@@ -31,7 +31,7 @@ pub use consistent_hash::ConsistentHashPolicy;
 pub use consistent_hash::VIRTUAL_NODES_PER_WORKER;
 pub use factory::PolicyFactory;
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
-pub(crate) use kv_aware::kv_aware_policy;
+pub(crate) use kv_aware::{kv_aware_policy, select_with_kv_observation_and_history};
 #[doc(hidden)]
 pub use kv_aware::PdWorkPrices;
 pub use kv_aware::{
@@ -44,9 +44,8 @@ pub use kv_aware::{
 };
 pub(crate) use kv_aware::{
     register_kv_target_for_policy, select_with_kv_observation, select_with_kv_observation_and_hint,
-    select_with_kv_observation_and_history, CompletionHistoryRequest, HistoryObservation,
-    HistoryPlugin, ObservedKvSelection, ObservedPrefillWork, QualifiedKvInput, SelectionIdentity,
-    ValidatedWorkPrices,
+    CompletionHistoryRequest, HistoryObservation, HistoryPlugin, ObservedKvSelection,
+    ObservedPrefillWork, QualifiedKvInput, SelectionIdentity, ValidatedWorkPrices,
 };
 pub use least_load::{least_by_load, LeastLoadPolicy};
 pub use power_of_two::PowerOfTwoPolicy;
