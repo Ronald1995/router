@@ -3,6 +3,7 @@
 use super::{placement::Destination, Router};
 use crate::backend::preprocess::{
     http_cache_read_fallback, prepare_completion_direct_inputs, prepare_http_kv_inputs,
+    prepare_local_cache_aware_kv_inputs,
 };
 use crate::core::Worker;
 use crate::kv_index::discovery::inferred_lora_name;
@@ -147,19 +148,40 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
             }
             Some(prepare_completion_direct_inputs(request, &pending)?)
         } else if let Ok(body) = serde_json::to_value(self.request) {
-            Some(
-                prepare_http_kv_inputs(
-                    &self.router.client,
-                    &pending,
-                    self.headers,
-                    &body,
-                    self.route,
-                    self.router.api_key.as_deref(),
-                    self.router.prefix_preparation_timeout,
-                    render_images,
+            if !render_images && self.router.local_prefix_keying {
+                if let Some(local) = prepare_local_cache_aware_kv_inputs(&pending, &body, self.route)
+                {
+                    Some(local)
+                } else {
+                    Some(
+                        prepare_http_kv_inputs(
+                            &self.router.client,
+                            &pending,
+                            self.headers,
+                            &body,
+                            self.route,
+                            self.router.api_key.as_deref(),
+                            self.router.prefix_preparation_timeout,
+                            render_images,
+                        )
+                        .await,
+                    )
+                }
+            } else {
+                Some(
+                    prepare_http_kv_inputs(
+                        &self.router.client,
+                        &pending,
+                        self.headers,
+                        &body,
+                        self.route,
+                        self.router.api_key.as_deref(),
+                        self.router.prefix_preparation_timeout,
+                        render_images,
+                    )
+                    .await,
                 )
-                .await,
-            )
+            }
         } else {
             None
         };

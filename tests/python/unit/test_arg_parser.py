@@ -1155,3 +1155,11 @@ class TestParseRouterArgs:
 
         # SystemExit with code 0 indicates help was displayed
         assert exc_info.value.code == 0
+
+    def test_parse_local_prefix_keying_arg(self):
+        """Test parsing --local-prefix-keying default and enabled values."""
+        default_args = parse_router_args([])
+        assert default_args.local_prefix_keying is False
+
+        enabled_args = parse_router_args(["--policy", "cache_aware", "--local-prefix-keying"])
+        assert enabled_args.local_prefix_keying is True

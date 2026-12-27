@@ -137,6 +137,8 @@ class RouterArgs:
     # Soft cell-affinity topology and cross-cell Peer-L1 hint gate; preserve positional slots.
     cell_group: List[str] = dataclasses.field(default_factory=list)
     cross_cell_peer_l1_hint: bool = False
+    # Zero-network local canonical prefix keying for cache_aware; preserve positional slots.
+    local_prefix_keying: bool = False
 
     @staticmethod
     def add_cli_args(
@@ -340,6 +342,13 @@ class RouterArgs:
             default=RouterArgs.cross_cell_peer_l1_hint,
             help="Allow X-Peer-L1-Hint across cell boundaries on cross-cell "
             "spillover (default: false, intra-cell hints only).",
+        )
+        parser.add_argument(
+            f"--{prefix}local-prefix-keying",
+            action="store_true",
+            default=RouterArgs.local_prefix_keying,
+            help="Use zero-network pure-Rust canonical local prefix keying for "
+            "cache_aware routing instead of calling worker HTTP /render endpoints.",
         )
         parser.add_argument(
             f"--{prefix}session-affinity",

@@ -8981,4 +8981,194 @@ mod tests {
         assert_eq!(healthy_prefill.load(), 0);
         assert_eq!(decode.load(), 0);
     }
+
+    #[tokio::test]
+    async fn local_prefix_keying_routes_cache_aware_prefix_home_and_hint_without_render_calls() {
+        let render_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let prefill_log = Arc::new(std::sync::Mutex::new(Vec::<(usize, Option<String>)>::new()));
+
+        let mut prefill_urls = Vec::new();
+        for idx in 0..2usize {
+            let rc_render = render_calls.clone();
+            let rc_tok = render_calls.clone();
+            let log = prefill_log.clone();
+            let url = spawn_test_server(
+                axum::Router::new()
+                    .route(
+                        "/v1/chat/completions/render",
+                        axum::routing::post(move || {
+                            let rc = rc_render.clone();
+                            async move {
+                                rc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                StatusCode::INTERNAL_SERVER_ERROR
+                            }
+                        }),
+                    )
+                    .route(
+                        "/tokenize",
+                        axum::routing::post(move || {
+                            let rc = rc_tok.clone();
+                            async move {
+                                rc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                StatusCode::INTERNAL_SERVER_ERROR
+                            }
+                        }),
+                    )
+                    .route(
+                        "/v1/chat/completions",
+                        axum::routing::post(move |headers: axum::http::HeaderMap| {
+                            let log = log.clone();
+                            async move {
+                                let hint = headers
+                                    .get(PEER_L1_HINT_HEADER)
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_owned);
+                                log.lock().unwrap().push((idx, hint));
+                                axum::Json(json!({"kv_transfer_params": {}}))
+                            }
+                        }),
+                    ),
+            )
+            .await;
+            prefill_urls.push(url);
+        }
+        let decode_url = spawn_test_server(axum::Router::new().fallback(|| async {
+            axum::Json(json!({
+                "id": "chatcmpl-local-prefix",
+                "object": "chat.completion",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop"
+                }]
+            }))
+        }))
+        .await;
+
+        let config = crate::config::RouterConfig {
+            policy: crate::config::PolicyConfig::CacheAware {
+                cache_threshold: 0.7,
+                balance_abs_threshold: 2,
+                balance_rel_threshold: 1.5,
+                eviction_interval_secs: 0,
+                max_tree_size: 100_000,
+            },
+            prefix_home_tokens: 16,
+            prefix_home_load_slack: 1,
+            enable_peer_l1_hint: true,
+            local_prefix_keying: true,
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, reqwest::Client::new(), 64, None, vec![])
+                .unwrap(),
+        );
+        let router = VllmPDRouter::new(vec![], vec![], None, &ctx)
+            .await
+            .unwrap();
+        let prefills: Vec<Arc<dyn Worker>> = prefill_urls
+            .iter()
+            .map(|url| {
+                let w: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                    url.clone(),
+                    WorkerType::Prefill {
+                        bootstrap_port: None,
+                    },
+                ));
+                router.runtime.pd_router.worker_registry.register(w.clone());
+                w
+            })
+            .collect();
+        let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
+        router
+            .runtime
+            .pd_router
+            .worker_registry
+            .register(decode.clone());
+
+        let long_system =
+            "You are a distributed inference architect optimizing 1024-card superpods. ".repeat(30);
+        let turn1 = json!({
+            "model": "step5",
+            "messages": [
+                {"role": "system", "content": long_system},
+                {"role": "user", "content": "Explain local prefix keying."}
+            ],
+            "stream": false
+        });
+        let resp1 = router
+            .runtime
+            .native_http(turn1, "/v1/chat/completions", None)
+            .await;
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let (home_idx, hint1) = prefill_log.lock().unwrap()[0].clone();
+        assert!(hint1.is_none(), "initial Prefix-Home pick must not emit hint");
+
+        // Turn 2 appends assistant thinking + tool_use + tool_result + user message;
+        // hold 1 active prefill on home_idx (still balanced) so only a Radix Tree
+        // cache hit keeps routing to home_idx.
+        let _warm_guard = router
+            .runtime
+            .pd_router
+            .pd_load
+            .admit_bound(prefills[home_idx].clone(), decode.clone());
+        let turn2 = json!({
+            "model": "step5",
+            "messages": [
+                {"role": "system", "content": long_system},
+                {"role": "user", "content": "Explain local prefix keying."},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "Checking prefix preservation."},
+                        {"type": "tool_use", "id": "t1", "name": "inspect", "input": {"k": 1}}
+                    ]
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "t1",
+                    "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "done"}]
+                },
+                {"role": "user", "content": "Summarize in one line."}
+            ],
+            "stream": false
+        });
+        let resp2 = router
+            .runtime
+            .native_http(turn2.clone(), "/v1/chat/completions", None)
+            .await;
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let (idx2, hint2) = prefill_log.lock().unwrap()[1].clone();
+        assert_eq!(idx2, home_idx, "Turn 2 must hit warm home_idx via Radix Tree");
+        assert!(hint2.is_none());
+
+        // Turn 3 overloads home_idx beyond balance_abs_threshold (4 vs 0):
+        // must shed to the idle peer and emit X-Peer-L1-Hint pointing to home_idx.
+        let _overload_guards: Vec<_> = (0..3)
+            .map(|_| {
+                router
+                    .runtime
+                    .pd_router
+                    .pd_load
+                    .admit_bound(prefills[home_idx].clone(), decode.clone())
+            })
+            .collect();
+        let resp3 = router
+            .runtime
+            .native_http(turn2, "/v1/chat/completions", None)
+            .await;
+        assert_eq!(resp3.status(), StatusCode::OK);
+        let (idx3, hint3) = prefill_log.lock().unwrap()[2].clone();
+        assert_eq!(idx3, 1 - home_idx, "Turn 3 must shed to idle peer");
+        assert_eq!(
+            hint3.as_deref(),
+            Some(prefills[home_idx].url()),
+            "shedding from warm home_idx must emit X-Peer-L1-Hint"
+        );
+        assert_eq!(
+            render_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "local_prefix_keying must never invoke /render or /tokenize"
+        );
+    }
 }

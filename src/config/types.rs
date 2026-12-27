@@ -151,6 +151,12 @@ pub struct RouterConfig {
     /// cell. Default `false` restricts hints to intra-cell peers.
     #[serde(default)]
     pub cross_cell_peer_l1_hint: bool,
+    /// Use zero-network pure-Rust canonical local prefix keying for
+    /// `cache_aware` routing instead of calling worker HTTP `/render`
+    /// endpoints. Eliminates Python APIServer GIL queuing and `missing_tokens`
+    /// timeouts under burst concurrency (`kv_aware` is unaffected).
+    #[serde(default)]
+    pub local_prefix_keying: bool,
     /// Hard pin in front of a stateless `--policy`. Off leaves current launch lines unchanged.
     #[serde(default)]
     pub session_affinity: SessionAffinityMode,
@@ -1539,6 +1545,7 @@ impl Default for RouterConfig {
             enable_peer_l1_hint: false,
             cell_groups: HashMap::new(),
             cross_cell_peer_l1_hint: false,
+            local_prefix_keying: false,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
@@ -1815,6 +1822,22 @@ mod tests {
         assert_eq!(configured.cell_groups.len(), 2);
         assert_eq!(configured.cell_groups["cell0"].len(), 2);
         assert!(configured.cross_cell_peer_l1_hint);
+    }
+
+    #[test]
+    fn test_local_prefix_keying_serde_default() {
+        let defaults = RouterConfig::default();
+        assert!(!defaults.local_prefix_keying);
+
+        let mut value = serde_json::to_value(&defaults).unwrap();
+        value.as_object_mut().unwrap().remove("local_prefix_keying");
+
+        let omitted: RouterConfig = serde_json::from_value(value.clone()).unwrap();
+        assert!(!omitted.local_prefix_keying);
+
+        value["local_prefix_keying"] = serde_json::json!(true);
+        let configured: RouterConfig = serde_json::from_value(value).unwrap();
+        assert!(configured.local_prefix_keying);
     }
 
     #[test]
@@ -2624,6 +2647,7 @@ mod tests {
             enable_peer_l1_hint: false,
             cell_groups: HashMap::new(),
             cross_cell_peer_l1_hint: false,
+            local_prefix_keying: false,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
@@ -2710,6 +2734,7 @@ mod tests {
             enable_peer_l1_hint: false,
             cell_groups: HashMap::new(),
             cross_cell_peer_l1_hint: false,
+            local_prefix_keying: false,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
@@ -2793,6 +2818,7 @@ mod tests {
             enable_peer_l1_hint: false,
             cell_groups: HashMap::new(),
             cross_cell_peer_l1_hint: false,
+            local_prefix_keying: false,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,

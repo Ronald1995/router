@@ -248,6 +248,11 @@ struct CliArgs {
     #[arg(long, default_value_t = false)]
     cross_cell_peer_l1_hint: bool,
 
+    /// Use zero-network pure-Rust local canonical prefix keying for cache_aware
+    /// routing instead of calling worker HTTP /render endpoints.
+    #[arg(long, default_value_t = false)]
+    local_prefix_keying: bool,
+
     /// Pin a session to the worker that served it. `off` leaves every current
     /// launch line unchanged. `hard` never moves a pin because of load.
     /// `kv_aware`, `sticky_least_loaded`, `consistent_hash`, and
@@ -800,6 +805,7 @@ impl CliArgs {
             enable_peer_l1_hint: self.enable_peer_l1_hint,
             cell_groups: vllm_router_rs::config::parse_cell_groups(&self.cell_group)?,
             cross_cell_peer_l1_hint: self.cross_cell_peer_l1_hint,
+            local_prefix_keying: self.local_prefix_keying,
             session_affinity: match self.session_affinity.as_str() {
                 "hard" => vllm_router_rs::config::SessionAffinityMode::Hard,
                 _ => vllm_router_rs::config::SessionAffinityMode::Off,
@@ -1146,6 +1152,20 @@ mod tests {
             vec!["http://127.0.0.1:8002".to_owned()]
         );
         assert!(cell_config.cross_cell_peer_l1_hint);
+        assert!(!default_config.local_prefix_keying);
+
+        let local_keying_config = CliArgs::try_parse_from([
+            "vllm-router",
+            "--policy",
+            "cache_aware",
+            "--worker-urls",
+            "http://127.0.0.1:8000",
+            "--local-prefix-keying",
+        ])
+        .unwrap()
+        .to_router_config(vec![])
+        .unwrap();
+        assert!(local_keying_config.local_prefix_keying);
     }
 
     #[test]

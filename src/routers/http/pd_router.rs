@@ -7,7 +7,8 @@ use super::pd_types::{
     PdRequestContext,
 };
 use crate::backend::preprocess::{
-    prepare_http_token_inputs_for_workers, router_token_inputs, HttpTokenInput,
+    prepare_http_token_inputs_for_workers, prepare_local_cache_aware_inputs, router_token_inputs,
+    HttpTokenInput,
 };
 use crate::core::worker::{fetch_worker_load, flush_worker_cache};
 use crate::core::{
@@ -84,6 +85,7 @@ pub struct PdRouterBase {
     api_key: Option<String>,
     admin_auth: PdAdminAuth,
     prefix_preparation_timeout: Duration,
+    pub(super) local_prefix_keying: bool,
     pub circuit_breaker_config: CircuitBreakerConfig,
     // Fallback DP size for servers that report no engine metrics
     pub dp_size: usize,
@@ -225,6 +227,11 @@ impl PdRouterBase {
                 router_token_inputs(bases, request, prompts)
             }
             None => {
+                if self.local_prefix_keying {
+                    if let Some(local) = prepare_local_cache_aware_inputs(workers, request, route) {
+                        return local;
+                    }
+                }
                 prepare_http_token_inputs_for_workers(
                     &self.client,
                     workers,
@@ -1025,6 +1032,7 @@ impl PdRouterBase {
             api_key: ctx.router_config.api_key.clone(),
             admin_auth,
             prefix_preparation_timeout: ctx.router_config.prefix_preparation_timeout(),
+            local_prefix_keying: ctx.router_config.local_prefix_keying,
             circuit_breaker_config: core_cb_config,
             dp_size: fallback_dp_size,
         })
@@ -1575,6 +1583,7 @@ mod tests {
             api_key: None,
             admin_auth: PdAdminAuth::default(),
             prefix_preparation_timeout: Duration::from_secs(1),
+            local_prefix_keying: false,
             circuit_breaker_config: CircuitBreakerConfig::default(),
             dp_size: 1,
         }
@@ -1599,6 +1608,7 @@ mod tests {
             api_key: None,
             admin_auth: PdAdminAuth::default(),
             prefix_preparation_timeout: Duration::from_secs(1),
+            local_prefix_keying: false,
             circuit_breaker_config: CircuitBreakerConfig::default(),
             dp_size,
         }

@@ -100,6 +100,8 @@ class Router:
             for two-level Rendezvous placement. Default: []
         cross_cell_peer_l1_hint: Allow X-Peer-L1-Hint across cell boundaries on cross-cell
             spillover. Default: False
+        local_prefix_keying: Use zero-network pure-Rust canonical local prefix keying for
+            cache_aware routing instead of calling worker HTTP /render endpoints. Default: False
         session_affinity: 'off' or 'hard'. 'hard' pins a session to the worker that
             served it, in front of a stateless policy. Default: 'off'
         session_affinity_ttl_secs: Idle seconds before a hard session pin is

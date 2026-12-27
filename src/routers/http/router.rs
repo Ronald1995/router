@@ -8,7 +8,9 @@ use super::completion_route::{prepare_completion_route, reject_full_report, Comp
 use super::kv_aware_history::HistoryAttempt;
 use super::program_adapter::{prepare_stream_usage_body, ProgramCompletion};
 use crate::backend::health::check_grpc_health_within;
-use crate::backend::preprocess::{http_cache_read_fallback, prepare_http_kv_inputs};
+use crate::backend::preprocess::{
+    http_cache_read_fallback, prepare_http_kv_inputs, prepare_local_cache_aware_kv_inputs,
+};
 use crate::backend::token_count::{
     client_token_ids_fingerprint, exact_prompt_tokens_from_json, prepared_chat_fingerprint,
 };
@@ -368,6 +370,7 @@ pub struct Router {
     circuit_breaker_config: CircuitBreakerConfig,
     kv_aware_session_affinity_ttl_secs: Option<u64>,
     enable_peer_l1_hint: bool,
+    local_prefix_keying: bool,
     completion_history: Option<HistoryPlugin>,
     prefix_preparation_timeout: Duration,
     health_config: HealthConfig,
@@ -899,6 +902,7 @@ impl Router {
                 .router_config
                 .kv_aware_session_affinity_ttl_secs,
             enable_peer_l1_hint: ctx.router_config.enable_peer_l1_hint,
+            local_prefix_keying: ctx.router_config.local_prefix_keying,
             completion_history,
             prefix_preparation_timeout: ctx.router_config.prefix_preparation_timeout(),
             health_config,
@@ -2908,19 +2912,39 @@ impl RouterTrait for Router {
             && !keys.kv.as_ref().is_some_and(|key| {
                 kv_ops.is_some_and(|ops| ops.has_affinity(&workers, lora_name, cache_salt, key))
             }) {
-            Some(
-                prepare_http_kv_inputs(
-                    &self.client,
-                    &workers,
-                    headers,
-                    &body,
-                    path,
-                    self.api_key.as_deref(),
-                    self.prefix_preparation_timeout,
-                    kv_ops.is_some(),
+            if self.local_prefix_keying && kv_ops.is_none() {
+                if let Some(local) = prepare_local_cache_aware_kv_inputs(&workers, &body, path) {
+                    Some(local)
+                } else {
+                    Some(
+                        prepare_http_kv_inputs(
+                            &self.client,
+                            &workers,
+                            headers,
+                            &body,
+                            path,
+                            self.api_key.as_deref(),
+                            self.prefix_preparation_timeout,
+                            false,
+                        )
+                        .await,
+                    )
+                }
+            } else {
+                Some(
+                    prepare_http_kv_inputs(
+                        &self.client,
+                        &workers,
+                        headers,
+                        &body,
+                        path,
+                        self.api_key.as_deref(),
+                        self.prefix_preparation_timeout,
+                        kv_ops.is_some(),
+                    )
+                    .await,
                 )
-                .await,
-            )
+            }
         } else {
             None
         };

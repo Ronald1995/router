@@ -489,6 +489,320 @@ fn expected_prompt_count(body: &serde_json::Value, route: &str) -> usize {
     }
 }
 
+/// Single-pass 4-byte-per-`u32` packer producing deterministic, strictly
+/// append-only prefix-preserving pseudo-token IDs for `CacheAwarePolicy`.
+/// Valid UTF-8 bytes never contain `0xFF`, so sentinel words cannot collide
+/// with packed text or canonical JSON payloads.
+const LOCAL_PREFIX_SYSTEM_SENTINEL: u32 = 0xFFFF_FF01;
+const LOCAL_PREFIX_TOOLS_SENTINEL: u32 = 0xFFFF_FF02;
+const LOCAL_PREFIX_MSG_START_SENTINEL: u32 = 0xFFFF_FF03;
+const LOCAL_PREFIX_FIELD_SENTINEL: u32 = 0xFFFF_FF04;
+const LOCAL_PREFIX_MSG_END_SENTINEL: u32 = 0xFFFF_FF05;
+
+struct LocalPrefixPacker {
+    out: Vec<u32>,
+    buf: [u8; 4],
+    len: usize,
+}
+
+impl LocalPrefixPacker {
+    fn with_capacity(word_cap: usize) -> Self {
+        Self {
+            out: Vec::with_capacity(word_cap),
+            buf: [0; 4],
+            len: 0,
+        }
+    }
+
+    fn push_bytes(&mut self, mut bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if self.len > 0 {
+            let need = 4 - self.len;
+            let take = need.min(bytes.len());
+            self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+            self.len += take;
+            bytes = &bytes[take..];
+            if self.len == 4 {
+                self.out.push(u32::from_be_bytes(self.buf));
+                self.len = 0;
+            }
+        }
+        let mut chunks = bytes.chunks_exact(4);
+        for chunk in &mut chunks {
+            self.out
+                .push(u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.len = rem.len();
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.len > 0 {
+            self.buf[self.len..].fill(0);
+            self.out.push(u32::from_be_bytes(self.buf));
+            self.len = 0;
+        }
+    }
+
+    fn push_sentinel(&mut self, sentinel: u32) {
+        self.flush();
+        self.out.push(sentinel);
+    }
+
+    fn finish(mut self) -> Vec<u32> {
+        self.flush();
+        self.out
+    }
+}
+
+fn push_canonical_json(packer: &mut LocalPrefixPacker, value: &serde_json::Value) {
+    match value {
+        serde_json::Value::Null => packer.push_bytes(b"null"),
+        serde_json::Value::Bool(true) => packer.push_bytes(b"true"),
+        serde_json::Value::Bool(false) => packer.push_bytes(b"false"),
+        serde_json::Value::Number(n) => packer.push_bytes(n.to_string().as_bytes()),
+        serde_json::Value::String(s) => {
+            packer.push_bytes(b"\x01");
+            packer.push_bytes(s.as_bytes());
+            packer.push_bytes(b"\x02");
+        }
+        serde_json::Value::Array(items) => {
+            packer.push_bytes(b"[");
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    packer.push_bytes(b",");
+                }
+                push_canonical_json(packer, item);
+            }
+            packer.push_bytes(b"]");
+        }
+        serde_json::Value::Object(map) => {
+            packer.push_bytes(b"{");
+            let mut entries: Vec<(&str, &serde_json::Value)> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            entries.sort_unstable_by_key(|(k, _)| *k);
+            for (idx, (k, v)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    packer.push_bytes(b",");
+                }
+                packer.push_bytes(b"\x01");
+                packer.push_bytes(k.as_bytes());
+                packer.push_bytes(b"\x02:");
+                push_canonical_json(packer, v);
+            }
+            packer.push_bytes(b"}");
+        }
+    }
+}
+
+fn push_chat_message(packer: &mut LocalPrefixPacker, message: &serde_json::Value) {
+    packer.push_sentinel(LOCAL_PREFIX_MSG_START_SENTINEL);
+    let Some(obj) = message.as_object() else {
+        push_canonical_json(packer, message);
+        packer.push_sentinel(LOCAL_PREFIX_MSG_END_SENTINEL);
+        return;
+    };
+    const FIELDS: [(&str, &[u8]); 8] = [
+        ("role", b"r:"),
+        ("name", b"n:"),
+        ("tool_call_id", b"i:"),
+        ("content", b"c:"),
+        ("reasoning_content", b"rc:"),
+        ("reasoning", b"rs:"),
+        ("tool_calls", b"tc:"),
+        ("function_call", b"fc:"),
+    ];
+    for (field, tag) in FIELDS {
+        if let Some(value) = obj.get(field).filter(|v| !v.is_null()) {
+            packer.push_sentinel(LOCAL_PREFIX_FIELD_SENTINEL);
+            packer.push_bytes(tag);
+            if let Some(text) = value.as_str() {
+                packer.push_bytes(text.as_bytes());
+            } else {
+                push_canonical_json(packer, value);
+            }
+        }
+    }
+    packer.push_sentinel(LOCAL_PREFIX_MSG_END_SENTINEL);
+}
+
+fn pack_chat_messages(
+    fields: &serde_json::Map<String, serde_json::Value>,
+) -> Option<Arc<[Vec<u32>]>> {
+    let messages = fields.get("messages").and_then(serde_json::Value::as_array)?;
+    if messages.is_empty() {
+        return None;
+    }
+    let mut packer = LocalPrefixPacker::with_capacity(messages.len().saturating_mul(32));
+    if let Some(system) = fields.get("system").filter(|v| !v.is_null()) {
+        packer.push_sentinel(LOCAL_PREFIX_SYSTEM_SENTINEL);
+        if let Some(text) = system.as_str() {
+            packer.push_bytes(text.as_bytes());
+        } else {
+            push_canonical_json(&mut packer, system);
+        }
+    }
+    if let Some(tools) = fields
+        .get("tools")
+        .filter(|v| !v.is_null() && v.as_array().is_none_or(|arr| !arr.is_empty()))
+    {
+        packer.push_sentinel(LOCAL_PREFIX_TOOLS_SENTINEL);
+        push_canonical_json(&mut packer, tools);
+    }
+    for message in messages {
+        push_chat_message(&mut packer, message);
+    }
+    let words = packer.finish();
+    (!words.is_empty()).then(|| Arc::from([words]))
+}
+
+fn pack_completion_prompt(prompt: &serde_json::Value) -> Option<Arc<[Vec<u32>]>> {
+    match prompt {
+        serde_json::Value::String(text) => {
+            if text.is_empty() {
+                return None;
+            }
+            let mut packer = LocalPrefixPacker::with_capacity(text.len() / 4 + 1);
+            packer.push_bytes(text.as_bytes());
+            let words = packer.finish();
+            (!words.is_empty()).then(|| Arc::from([words]))
+        }
+        serde_json::Value::Array(items) => {
+            if items.is_empty() {
+                return None;
+            }
+            if let Ok(token_ids) = token_prompts(prompt) {
+                return Some(token_ids);
+            }
+            if !items.iter().all(serde_json::Value::is_string) {
+                return None;
+            }
+            let mut prompts = Vec::with_capacity(items.len());
+            for item in items {
+                let text = item.as_str()?;
+                if text.is_empty() {
+                    return None;
+                }
+                let mut packer = LocalPrefixPacker::with_capacity(text.len() / 4 + 1);
+                packer.push_bytes(text.as_bytes());
+                prompts.push(packer.finish());
+            }
+            (!prompts.is_empty()).then(|| Arc::from(prompts))
+        }
+        _ => None,
+    }
+}
+
+fn pack_responses_input(
+    fields: &serde_json::Map<String, serde_json::Value>,
+) -> Option<Arc<[Vec<u32>]>> {
+    let input = fields.get("input").filter(|v| !v.is_null())?;
+    let mut packer = LocalPrefixPacker::with_capacity(64);
+    if let Some(instructions) = fields
+        .get("instructions")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        packer.push_sentinel(LOCAL_PREFIX_SYSTEM_SENTINEL);
+        packer.push_bytes(instructions.as_bytes());
+    }
+    if let Some(tools) = fields
+        .get("tools")
+        .filter(|v| !v.is_null() && v.as_array().is_none_or(|arr| !arr.is_empty()))
+    {
+        packer.push_sentinel(LOCAL_PREFIX_TOOLS_SENTINEL);
+        push_canonical_json(&mut packer, tools);
+    }
+    match input {
+        serde_json::Value::String(text) if !text.is_empty() => {
+            packer.push_sentinel(LOCAL_PREFIX_MSG_START_SENTINEL);
+            packer.push_bytes(text.as_bytes());
+            packer.push_sentinel(LOCAL_PREFIX_MSG_END_SENTINEL);
+        }
+        serde_json::Value::Array(items) if !items.is_empty() => {
+            for item in items {
+                push_chat_message(&mut packer, item);
+            }
+        }
+        _ => return None,
+    }
+    let words = packer.finish();
+    (!words.is_empty()).then(|| Arc::from([words]))
+}
+
+/// Pure-Rust, zero-network, strictly prefix-preserving canonical tokenizer for
+/// `CacheAwarePolicy` Radix Tree and Rendezvous `Prefix-Home` routing.
+///
+/// Packs UTF-8 prompt bytes 4 bytes per `u32` (~1 token per word) with
+/// non-UTF-8 sentinel words (`0xFFFF_FF0x`) between messages so multi-turn
+/// conversations preserve 100% of earlier turns' leading `u32` words.
+/// Returns `None` only when the payload has neither valid `messages`,
+/// `prompt`, nor `/v1/responses` `input`.
+pub(crate) fn build_local_cache_aware_prompts(
+    body: &serde_json::Value,
+    route: &str,
+) -> Option<Arc<[Vec<u32>]>> {
+    let fields = body.as_object()?;
+    match route {
+        "/v1/chat/completions" | "/v1/messages" => pack_chat_messages(fields),
+        "/v1/completions" => fields.get("prompt").and_then(pack_completion_prompt),
+        "/v1/responses" => pack_responses_input(fields),
+        _ => pack_chat_messages(fields)
+            .or_else(|| fields.get("prompt").and_then(pack_completion_prompt))
+            .or_else(|| pack_responses_input(fields)),
+    }
+}
+
+/// Build per-worker `HttpTokenInput` maps locally without HTTP `/render` calls.
+/// Returns `None` if the request body cannot be locally keyed.
+pub(crate) fn prepare_local_cache_aware_inputs(
+    workers: &[Arc<dyn Worker>],
+    body: &serde_json::Value,
+    route: &str,
+) -> Option<std::collections::HashMap<String, Result<HttpTokenInput, &'static str>>> {
+    if workers.is_empty() {
+        return Some(std::collections::HashMap::new());
+    }
+    let prompts = build_local_cache_aware_prompts(body, route)?;
+    let mut outputs = std::collections::HashMap::with_capacity(workers.len());
+    for worker in workers {
+        outputs.entry(worker.base_url().to_owned()).or_insert_with(|| {
+            Ok(HttpTokenInput {
+                prompts: prompts.clone(),
+                image: None,
+                source: "local_prefix",
+            })
+        });
+    }
+    Some(outputs)
+}
+
+/// Build `WorkerTokenInputs` locally for Regular-mode `CacheAwarePolicy`
+/// without HTTP `/render` calls. Returns `None` if the body cannot be keyed.
+pub(crate) fn prepare_local_cache_aware_kv_inputs(
+    workers: &[Arc<dyn Worker>],
+    body: &serde_json::Value,
+    route: &str,
+) -> Option<WorkerTokenInputs> {
+    if workers.is_empty() {
+        return Some(WorkerTokenInputs::new());
+    }
+    let prompts = build_local_cache_aware_prompts(body, route)?;
+    let mut inputs = WorkerTokenInputs::new();
+    for worker in workers {
+        let base = worker.base_url();
+        if !inputs.contains_key(base) {
+            inputs.insert(base.to_owned(), prompts.clone());
+        }
+    }
+    Some(inputs)
+}
+
 /// Prepare HTTP token inputs using **single-render per homogeneous signature**.
 ///
 /// Workers sharing the same render signature (normalized `model_id`) are
@@ -2970,5 +3284,165 @@ mod tests {
             err.to_string().contains("missing a string `text` field"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn local_cache_aware_prompts_preserve_exact_multi_turn_prefix_and_hit_radix_tree() {
+        use crate::core::{BasicWorker, WorkerType};
+        use crate::policies::{CacheAwareConfig, CacheAwarePolicy, KvRequestTokens};
+
+        let tools_a = serde_json::json!([{
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+            }
+        }]);
+        // Identical tools with different object key ordering must canonicalize identically.
+        let tools_b = serde_json::json!([{
+            "function": {
+                "parameters": {"properties": {"path": {"type": "string"}}, "type": "object"},
+                "name": "read_file"
+            },
+            "type": "function"
+        }]);
+        let long_system =
+            "You are a senior systems engineer debugging distributed KV caches. ".repeat(30);
+        let turn1 = serde_json::json!({
+            "model": "step5",
+            "tools": tools_a,
+            "messages": [
+                {"role": "system", "content": long_system},
+                {"role": "user", "content": "Inspect the mooncake transfer path and explain why latency spiked."}
+            ],
+            "max_tokens": 128,
+            "temperature": 0.2
+        });
+        let turn2 = serde_json::json!({
+            "model": "step5",
+            "tools": tools_b,
+            "messages": [
+                {"role": "system", "content": long_system},
+                {"role": "user", "content": "Inspect the mooncake transfer path and explain why latency spiked."},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "Let me read the transport code first."},
+                        {"type": "tool_use", "id": "call_1", "name": "read_file", "input": {"path": "transport.rs"}}
+                    ]
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_1",
+                    "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "ok"}]
+                },
+                {"role": "user", "content": "Now summarize the fix."}
+            ],
+            "max_tokens": 256,
+            "stream": true
+        });
+
+        let p1 = build_local_cache_aware_prompts(&turn1, "/v1/chat/completions").unwrap();
+        let p2 = build_local_cache_aware_prompts(&turn2, "/v1/chat/completions").unwrap();
+        assert_eq!(p1.len(), 1);
+        assert_eq!(p2.len(), 1);
+        assert!(p2[0].len() > p1[0].len());
+        assert_eq!(
+            &p2[0][..p1[0].len()],
+            &p1[0][..],
+            "Turn 2 must preserve 100% of Turn 1's leading pseudo-token prefix"
+        );
+        // Verify Radix Tree matches Turn 2 to Turn 1's worker at >0.8 match rate.
+        let ratio = p1[0].len() as f64 / p2[0].len() as f64;
+        assert!(ratio > 0.8, "expected >0.8 shared prefix ratio, got {ratio}");
+
+        let workers: Vec<Arc<dyn Worker>> = vec![
+            Arc::new(BasicWorker::new("http://w0:8000".into(), WorkerType::Regular)),
+            Arc::new(BasicWorker::new("http://w1:8000".into(), WorkerType::Regular)),
+        ];
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            cache_threshold: 0.8,
+            balance_abs_threshold: 32,
+            balance_rel_threshold: 4.0,
+            eviction_interval_secs: 0,
+            max_tree_size: 100_000,
+        })
+        .with_prefix_home(32, 2);
+
+        let inputs1 =
+            prepare_local_cache_aware_kv_inputs(&workers, &turn1, "/v1/chat/completions").unwrap();
+        let prep1 = policy
+            .prepare_selection(
+                &workers,
+                KvRequestTokens::PerWorker(&inputs1),
+                Some("step5"),
+                None,
+                None,
+            )
+            .unwrap();
+        let (picked1, _) = policy
+            .select_prepared_with_hint(&workers, Some(&prep1), "prefill", false)
+            .unwrap();
+
+        // Make the non-warm worker look slightly less loaded so only a >0.8 Radix Tree hit keeps picked1.
+        workers[picked1].increment_load();
+        let inputs2 =
+            prepare_local_cache_aware_kv_inputs(&workers, &turn2, "/v1/chat/completions").unwrap();
+        let prep2 = policy
+            .prepare_selection(
+                &workers,
+                KvRequestTokens::PerWorker(&inputs2),
+                Some("step5"),
+                None,
+                None,
+            )
+            .unwrap();
+        let (picked2, _) = policy
+            .select_prepared_with_hint(&workers, Some(&prep2), "prefill", false)
+            .unwrap();
+        assert_eq!(
+            picked2, picked1,
+            "Turn 2 must hit Turn 1's worker in the Radix Tree via local prefix keying"
+        );
+    }
+
+    #[test]
+    fn local_cache_aware_prompts_handle_completions_and_empty_payloads() {
+        let s1 = build_local_cache_aware_prompts(
+            &serde_json::json!({"prompt": "The quick brown fox"}),
+            "/v1/completions",
+        )
+        .unwrap();
+        let s2 = build_local_cache_aware_prompts(
+            &serde_json::json!({"prompt": "The quick brown fox jumps over the lazy dog"}),
+            "/v1/completions",
+        )
+        .unwrap();
+        assert_eq!(&s2[0][..4], &s1[0][..4]);
+
+        let raw = build_local_cache_aware_prompts(
+            &serde_json::json!({"prompt": [11, 22, 33, 44]}),
+            "/v1/completions",
+        )
+        .unwrap();
+        assert_eq!(raw[0], vec![11, 22, 33, 44]);
+
+        let batch = build_local_cache_aware_prompts(
+            &serde_json::json!({"prompt": ["alpha prompt", "beta prompt"]}),
+            "/v1/completions",
+        )
+        .unwrap();
+        assert_eq!(batch.len(), 2);
+
+        assert!(build_local_cache_aware_prompts(
+            &serde_json::json!({"model": "x"}),
+            "/v1/chat/completions"
+        )
+        .is_none());
+        assert!(build_local_cache_aware_prompts(
+            &serde_json::json!({"messages": []}),
+            "/v1/chat/completions"
+        )
+        .is_none());
     }
 }
