@@ -529,12 +529,10 @@ impl LocalPrefixPacker {
                 self.len = 0;
             }
         }
-        let mut chunks = bytes.chunks_exact(4);
-        for chunk in &mut chunks {
-            self.out
-                .push(u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        let (chunks, rem) = bytes.as_chunks::<4>();
+        for &chunk in chunks {
+            self.out.push(u32::from_be_bytes(chunk));
         }
-        let rem = chunks.remainder();
         if !rem.is_empty() {
             self.buf[..rem.len()].copy_from_slice(rem);
             self.len = rem.len();
