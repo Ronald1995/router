@@ -98,6 +98,11 @@ pub struct PreparedCacheSelection {
     tree: Arc<Tree>,
     scope_prefix_len: usize,
     candidates: HashMap<String, (Vec<Arc<str>>, f64)>,
+    /// Shared encoded prompt keys per normalized model key so healthy
+    /// homogeneous peers missing from `candidates` still participate in
+    /// Radix Tree / Prefix-Home selection instead of falling back to
+    /// `missing_tokens`.
+    model_keys: HashMap<String, Vec<Arc<str>>>,
 }
 
 /// Cache-aware routing policy
@@ -363,6 +368,32 @@ impl CacheAwarePolicy {
         }
     }
 
+    fn match_rate_for_keys(
+        tree: &Tree,
+        worker_url: &str,
+        keys: &[Arc<str>],
+        scope_prefix_len: usize,
+    ) -> f64 {
+        let mut matched = 0usize;
+        let mut input = 0usize;
+        for key in keys {
+            let hit = tree.prefix_match_tenant_char_count(key, worker_url);
+            // The ASCII identity prefix isolates caches but earns no
+            // token credit, including partial matches between digests.
+            let (hit_tokens, input_tokens) = cache_routing::token_prefix_counts(
+                &key[scope_prefix_len..],
+                hit.saturating_sub(scope_prefix_len),
+            );
+            matched += hit_tokens;
+            input += input_tokens;
+        }
+        if input == 0 {
+            0.0
+        } else {
+            matched as f64 / input as f64
+        }
+    }
+
     pub(crate) fn prepare_selection(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -395,6 +426,8 @@ impl CacheAwarePolicy {
         // for every candidate.
         let mut encoded: HashMap<&[u32], Arc<str>> = HashMap::new();
         let mut candidates = HashMap::new();
+        let mut model_keys: HashMap<String, Vec<Arc<str>>> = HashMap::new();
+        let scope_prefix_len = scope_prefix.len();
         for index in healthy {
             let worker = &workers[index];
             let prompts = tokens.prompts_for(worker.as_ref());
@@ -412,31 +445,18 @@ impl CacheAwarePolicy {
                         .clone()
                 })
                 .collect();
-            let mut matched = 0usize;
-            let mut input = 0usize;
-            for key in &keys {
-                let hit = tree.prefix_match_tenant_char_count(key, worker.url());
-                // The ASCII identity prefix isolates caches but earns no
-                // token credit, including partial matches between digests.
-                let (hit_tokens, input_tokens) = cache_routing::token_prefix_counts(
-                    &key[scope_prefix.len()..],
-                    hit.saturating_sub(scope_prefix.len()),
-                );
-                matched += hit_tokens;
-                input += input_tokens;
-            }
-            let rate = if input == 0 {
-                0.0
-            } else {
-                matched as f64 / input as f64
-            };
+            let rate = Self::match_rate_for_keys(&tree, worker.url(), &keys, scope_prefix_len);
+            let worker_model = normalize_model_key(worker.model_id());
+            model_keys
+                .entry(worker_model.to_owned())
+                .or_insert_with(|| keys.clone());
             candidates.insert(worker.url().to_owned(), (keys, rate));
         }
-        let scope_prefix_len = scope_prefix.len();
         Some(PreparedCacheSelection {
             tree,
             scope_prefix_len,
             candidates,
+            model_keys,
         })
     }
 
@@ -473,7 +493,7 @@ impl CacheAwarePolicy {
         &self,
         workers: &[Arc<dyn Worker>],
         healthy: &[usize],
-        matches: &[&(Vec<Arc<str>>, f64)],
+        matches: &[(&[Arc<str>], f64)],
         scope_prefix_len: usize,
     ) -> Option<(usize, Option<Vec<usize>>)> {
         if self.prefix_home_tokens == 0 || healthy.is_empty() {
@@ -491,7 +511,7 @@ impl CacheAwarePolicy {
     fn pick_best_rate_owner(
         workers: &[Arc<dyn Worker>],
         healthy: &[usize],
-        matches: &[&(Vec<Arc<str>>, f64)],
+        matches: &[(&[Arc<str>], f64)],
         best_rate: f64,
         selected_pos: usize,
     ) -> Option<usize> {
@@ -511,7 +531,7 @@ impl CacheAwarePolicy {
     fn pick_best_rate_owner_any(
         workers: &[Arc<dyn Worker>],
         healthy: &[usize],
-        matches: &[&(Vec<Arc<str>>, f64)],
+        matches: &[(&[Arc<str>], f64)],
         best_rate: f64,
     ) -> Option<usize> {
         (0..healthy.len())
@@ -571,17 +591,38 @@ impl CacheAwarePolicy {
         probe: bool,
     ) -> Option<(usize, Option<String>)> {
         let healthy = get_healthy_worker_indices(workers);
-        let (min_load, max_load) = self.load_range(workers, &healthy);
-        let imbalanced = self.is_imbalanced(min_load, max_load);
-        if imbalanced && !probe {
-            RouterMetrics::record_load_balancing_event();
-            RouterMetrics::set_load_range(max_load, min_load);
+        // Allow partial candidate success: use prepared entries directly, fill
+        // in homogeneous peers from shared model keys, and only fall back to
+        // `missing_tokens` when ZERO healthy candidates have prepared tokens.
+        let mut active_healthy = Vec::with_capacity(healthy.len());
+        let mut matches: Vec<(&[Arc<str>], f64)> = Vec::with_capacity(healthy.len());
+        if let Some(prepared) = prepared {
+            for &worker_idx in &healthy {
+                let worker = &workers[worker_idx];
+                if let Some((keys, rate)) = prepared.candidates.get(worker.url()) {
+                    active_healthy.push(worker_idx);
+                    matches.push((keys.as_slice(), *rate));
+                } else if let Some(shared_keys) = prepared
+                    .model_keys
+                    .get(normalize_model_key(worker.model_id()))
+                {
+                    let rate = Self::match_rate_for_keys(
+                        &prepared.tree,
+                        worker.url(),
+                        shared_keys,
+                        prepared.scope_prefix_len,
+                    );
+                    active_healthy.push(worker_idx);
+                    matches.push((shared_keys.as_slice(), rate));
+                }
+            }
         }
-        let matches: Option<Vec<_>> = healthy
-            .iter()
-            .map(|&i| prepared?.candidates.get(workers[i].url()))
-            .collect();
-        let Some((prepared, matches)) = prepared.zip(matches) else {
+        let Some(prepared) = prepared.filter(|_| !matches.is_empty()) else {
+            let (min_load, max_load) = self.load_range(workers, &healthy);
+            if self.is_imbalanced(min_load, max_load) && !probe {
+                RouterMetrics::record_load_balancing_event();
+                RouterMetrics::set_load_range(max_load, min_load);
+            }
             if !probe {
                 RouterMetrics::record_prefix_routing_decision(
                     "cache_aware",
@@ -593,6 +634,13 @@ impl CacheAwarePolicy {
             Self::record_selection(workers, index);
             return Some((index, None));
         };
+        let healthy = active_healthy;
+        let (min_load, max_load) = self.load_range(workers, &healthy);
+        let imbalanced = self.is_imbalanced(min_load, max_load);
+        if imbalanced && !probe {
+            RouterMetrics::record_load_balancing_event();
+            RouterMetrics::set_load_range(max_load, min_load);
+        }
         let best_rate = matches
             .iter()
             .map(|(_, rate)| *rate)
@@ -645,7 +693,7 @@ impl CacheAwarePolicy {
                     .map(|owner_pos| workers[healthy[owner_pos]].url().to_owned())
             } else {
                 home_owner
-                    .filter(|&home_pos| home_pos != position)
+                    .filter(|&home_pos| home_pos != position && matches[home_pos].1 > 0.0)
                     .map(|home_pos| workers[healthy[home_pos]].url().to_owned())
             };
             let peer_hint = self
@@ -692,8 +740,11 @@ impl CacheAwarePolicy {
                         (0..healthy.len()).map(|i| (i, workers[healthy[i]].load())),
                     )?,
                 };
-                let raw_hint =
-                    (position != home_pos).then(|| workers[healthy[home_pos]].url().to_owned());
+                // Only emit X-Peer-L1-Hint if the Prefix-Home owner actually
+                // has cached prefix tokens in the Radix Tree; suppress cold-miss
+                // hints when `home` has 0 matched tokens.
+                let raw_hint = (position != home_pos && matches[home_pos].1 > 0.0)
+                    .then(|| workers[healthy[home_pos]].url().to_owned());
                 let peer_hint = self
                     .cell_topology
                     .filter_peer_hint(workers[healthy[position]].url(), raw_hint);
@@ -2382,8 +2433,16 @@ mod tests {
         assert_eq!(picked_spill_gated, remote_workers[1]);
         assert!(hint_spill_gated.is_none());
 
-        // 3. Same cross-cell spillover with cross_cell_peer_l1_hint=true emits the hint!
+        // 3. Same cross-cell spillover with cross_cell_peer_l1_hint=true emits the hint
+        // when `home` has cached the shared leading prefix in its Radix Tree.
         let policy_cross = make_policy(true);
+        policy_cross.record_prompt(
+            &workers[home],
+            KvRequestTokens::Shared(Some(&prompt)),
+            None,
+            None,
+            None,
+        );
         let prep_3 = policy_cross
             .prepare_selection(
                 &workers,
@@ -2501,5 +2560,154 @@ mod tests {
             ),
             "missing load_imbalance hint metric in:\n{rendered}"
         );
+    }
+
+    #[test]
+    fn partial_prepared_candidates_still_use_radix_tree_and_prefix_home() {
+        let (policy, workers) = cache_fixture(
+            3,
+            CacheAwareConfig {
+                cache_threshold: 0.5,
+                balance_abs_threshold: 32,
+                balance_rel_threshold: 4.0,
+                ..Default::default()
+            },
+        );
+        let policy = policy.with_prefix_home(4, 2);
+        let prompt = vec![10u32, 20, 30, 40, 50, 60];
+
+        // Warm worker 1 directly in the tree.
+        policy.record_prompt(
+            &workers[1],
+            KvRequestTokens::Shared(Some(&prompt)),
+            None,
+            None,
+            None,
+        );
+
+        // Simulate partial render: only worker 0 got rendered tokens in PerWorker
+        // (workers 1 and 2 failed/timed out). Homogeneous peer sharing must still
+        // find worker 1's warm cache hit without falling back to `missing_tokens`!
+        let mut partial_inputs = WorkerTokenInputs::new();
+        partial_inputs.insert(
+            workers[0].base_url().to_owned(),
+            Arc::from(vec![prompt.clone()]),
+        );
+        let prepared = policy
+            .prepare_selection(
+                &workers,
+                KvRequestTokens::PerWorker(&partial_inputs),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let (picked, hint) = metrics::with_local_recorder(&recorder, || {
+            policy
+                .select_prepared_with_hint(&workers, Some(&prepared), "prefill", false)
+                .unwrap()
+        });
+        assert_eq!(picked, 1);
+        assert!(hint.is_none());
+        let rendered = handle.render();
+        assert!(
+            !rendered.contains("outcome=\"missing_tokens\""),
+            "partial candidate success must not fall back to missing_tokens:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("outcome=\"prefix_hit\""),
+            "expected prefix_hit on shared homogeneous keys:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn prefix_home_overload_suppresses_hint_on_true_cold_miss_and_emits_when_warm() {
+        let (policy, workers) = cache_fixture(
+            3,
+            CacheAwareConfig {
+                cache_threshold: 0.9,
+                balance_abs_threshold: 32,
+                balance_rel_threshold: 4.0,
+                ..Default::default()
+            },
+        );
+        let policy = policy.with_prefix_home(4, 1);
+
+        // Determine the Prefix-Home for `[71, 72, 73, 74]` without warming the tree.
+        let cold_prompt = [71u32, 72, 73, 74, 1, 2, 3, 4];
+        let probe_prep = policy
+            .prepare_selection(
+                &workers,
+                KvRequestTokens::Shared(Some(&cold_prompt)),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let home = policy
+            .prefix_home_owner_with_cell(
+                &workers,
+                &[0, 1, 2],
+                &[
+                    (probe_prep.candidates[workers[0].url()].0.as_slice(), 0.0),
+                    (probe_prep.candidates[workers[1].url()].0.as_slice(), 0.0),
+                    (probe_prep.candidates[workers[2].url()].0.as_slice(), 0.0),
+                ],
+                probe_prep.scope_prefix_len,
+            )
+            .unwrap()
+            .0;
+
+        // Overload `home` on a TRUE cold miss (0 cached tokens in tree for `home`).
+        for _ in 0..3 {
+            workers[home].increment_load();
+        }
+        let other_a = (home + 1) % workers.len();
+        let other_b = (home + 2) % workers.len();
+        workers[other_a].increment_load(); // other_b is uniquely least-loaded (0)
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let (picked_cold, hint_cold) = metrics::with_local_recorder(&recorder, || {
+            policy
+                .select_prepared_with_hint(&workers, Some(&probe_prep), "prefill", false)
+                .unwrap()
+        });
+        assert_eq!(picked_cold, other_b);
+        assert!(
+            hint_cold.is_none(),
+            "true cold miss with 0 cached tokens on home must suppress X-Peer-L1-Hint"
+        );
+        let rendered = handle.render();
+        assert!(
+            !rendered.contains("vllm_router_peer_l1_hint_emitted_total"),
+            "suppressed cold-miss hint must not increment peer_l1_hint_emitted_total:\n{rendered}"
+        );
+
+        // Now warm `home` with a prompt sharing the 4-token leading prefix, then
+        // shed a second request -> `home` has >0 matched tokens -> hint IS emitted!
+        policy.record_prompt(
+            &workers[home],
+            KvRequestTokens::Shared(Some(&[71u32, 72, 73, 74, 10, 20, 30, 40])),
+            None,
+            None,
+            None,
+        );
+        let warm_shed_prep = policy
+            .prepare_selection(
+                &workers,
+                KvRequestTokens::Shared(Some(&[71u32, 72, 73, 74, 99, 98, 97, 96])),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let (picked_warm, hint_warm) = policy
+            .select_prepared_with_hint(&workers, Some(&warm_shed_prep), "prefill", false)
+            .unwrap();
+        assert_eq!(picked_warm, other_b);
+        assert_eq!(hint_warm.as_deref(), Some(workers[home].url()));
     }
 }

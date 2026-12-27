@@ -1198,8 +1198,16 @@ mod tests {
         assert_eq!(spill_gated.decode.worker_index, remote_d);
         assert!(spill_gated.prefill_peer_hint.is_none());
 
-        // With cross_cell_peer_l1_hint=true, cross-cell spillover emits the hint!
+        // With cross_cell_peer_l1_hint=true, cross-cell spillover emits the hint
+        // when home_p holds the cached leading prefix in its Radix Tree.
         let cross_policy = make_policy(true);
+        cross_policy.record_prompt(
+            &prefill[home_p],
+            KvRequestTokens::Shared(Some(&prompt)),
+            None,
+            None,
+            None,
+        );
         let prep_cross = cross_policy
             .prepare_selection(
                 &prefill,
