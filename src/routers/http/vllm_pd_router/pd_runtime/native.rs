@@ -333,7 +333,7 @@ impl PdRuntime {
         }
     }
 
-    pub(super) async fn native_http(
+    pub(in crate::routers::http::vllm_pd_router) async fn native_http(
         &self,
         body: Value,
         path: &str,
