@@ -1814,7 +1814,10 @@ mod tests {
 
     #[test]
     fn token_weighted_cache_aware_sheds_heavy_prompt_and_emits_peer_l1_hint() {
-        use crate::policies::{CacheAwareConfig, CacheAwarePolicy, WorkerTokenInputs};
+        use crate::policies::{
+            CacheAwareConfig, CacheAwarePolicy, RoundRobinPolicy, WorkerTokenInputs,
+        };
+        use std::collections::HashMap;
 
         struct FixedTokenLoads(HashMap<PdEndpoint, StageLoad>);
         impl PdReadLoad for FixedTokenLoads {
