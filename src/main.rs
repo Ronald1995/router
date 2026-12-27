@@ -253,6 +253,12 @@ struct CliArgs {
     #[arg(long, default_value_t = false)]
     local_prefix_keying: bool,
 
+    /// Optional token-weighted Prefill load unit for cache_aware P/D routing
+    /// (effective_load = active_requests + active_prefill_tokens / unit).
+    /// 0 disables token weighting and preserves pure request-count ranking.
+    #[arg(long, default_value_t = 0)]
+    prefill_load_token_unit: u64,
+
     /// Pin a session to the worker that served it. `off` leaves every current
     /// launch line unchanged. `hard` never moves a pin because of load.
     /// `kv_aware`, `sticky_least_loaded`, `consistent_hash`, and
@@ -806,6 +812,7 @@ impl CliArgs {
             cell_groups: vllm_router_rs::config::parse_cell_groups(&self.cell_group)?,
             cross_cell_peer_l1_hint: self.cross_cell_peer_l1_hint,
             local_prefix_keying: self.local_prefix_keying,
+            prefill_load_token_unit: self.prefill_load_token_unit,
             session_affinity: match self.session_affinity.as_str() {
                 "hard" => vllm_router_rs::config::SessionAffinityMode::Hard,
                 _ => vllm_router_rs::config::SessionAffinityMode::Off,
@@ -1161,11 +1168,15 @@ mod tests {
             "--worker-urls",
             "http://127.0.0.1:8000",
             "--local-prefix-keying",
+            "--prefill-load-token-unit",
+            "16384",
         ])
         .unwrap()
         .to_router_config(vec![])
         .unwrap();
         assert!(local_keying_config.local_prefix_keying);
+        assert_eq!(local_keying_config.prefill_load_token_unit, 16384);
+        assert_eq!(default_config.prefill_load_token_unit, 0);
     }
 
     #[test]

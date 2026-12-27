@@ -115,6 +115,7 @@ pub struct CacheAwarePolicy {
     config: CacheAwareConfig,
     prefix_home_tokens: usize,
     prefix_home_load_slack: usize,
+    prefill_load_token_unit: u64,
     cell_topology: Arc<CellTopology>,
     trees: Arc<DashMap<String, Arc<Tree>>>, // model_id -> Arc<Tree>
     eviction_handle: Option<thread::JoinHandle<()>>,
@@ -159,10 +160,22 @@ impl CacheAwarePolicy {
             config,
             prefix_home_tokens: 0,
             prefix_home_load_slack: crate::config::DEFAULT_PREFIX_HOME_LOAD_SLACK,
+            prefill_load_token_unit: 0,
             cell_topology: Arc::new(CellTopology::default()),
             trees,
             eviction_handle,
         }
+    }
+
+    /// Configure token-weighted Prefill load projection (`requests + active_tokens / unit`).
+    /// Setting `0` preserves pure request-count load ranking.
+    pub fn with_prefill_load_token_unit(mut self, unit: u64) -> Self {
+        self.prefill_load_token_unit = unit;
+        self
+    }
+
+    pub fn prefill_load_token_unit(&self) -> u64 {
+        self.prefill_load_token_unit
     }
 
     /// Configure Rendezvous-hash Prefix-Home placement for cold misses.
@@ -737,7 +750,19 @@ impl CacheAwarePolicy {
         ) {
             let home_load = workers[healthy[home_pos]].load();
             if home_load <= min_load.saturating_add(self.prefix_home_load_slack) {
-                (home_pos, None, "prefix_home", Some("pinned"), None)
+                // If an earlier shed left a strictly warmer prefix on another peer,
+                // attach a peer-L1 hint so the home worker pulls it over HCCS/RDMA.
+                let raw_hint = if best_rate > matches[home_pos].1 && best_rate > 0.0 {
+                    Self::pick_best_rate_owner(workers, &healthy, &matches, best_rate, home_pos)
+                        .map(|owner_pos| workers[healthy[owner_pos]].url().to_owned())
+                } else {
+                    None
+                };
+                let peer_hint = self
+                    .cell_topology
+                    .filter_peer_hint(workers[healthy[home_pos]].url(), raw_hint);
+                let hint_reason = peer_hint.is_some().then_some("prefix_home_warm_peer");
+                (home_pos, peer_hint, "prefix_home", Some("pinned"), hint_reason)
             } else {
                 // First try intra-cell shedding; if the entire home cell is
                 // overloaded, spill over to the least-loaded healthy worker.
@@ -761,11 +786,19 @@ impl CacheAwarePolicy {
                         (0..healthy.len()).map(|i| (i, workers[healthy[i]].load())),
                     )?,
                 };
-                // Only emit X-Peer-L1-Hint if the Prefix-Home owner actually
-                // has cached prefix tokens in the Radix Tree; suppress cold-miss
-                // hints when `home` has 0 matched tokens.
-                let raw_hint = (position != home_pos && matches[home_pos].1 > 0.0)
-                    .then(|| workers[healthy[home_pos]].url().to_owned());
+                // Emit X-Peer-L1-Hint pointing to the warmest non-self peer
+                // (preferring the highest match-rate peer, falling back to
+                // Prefix-Home if it has cached tokens); suppress cold-miss hints.
+                let raw_hint = if best_rate > 0.0 {
+                    Self::pick_best_rate_owner(workers, &healthy, &matches, best_rate, position)
+                        .map(|owner_pos| workers[healthy[owner_pos]].url().to_owned())
+                        .or_else(|| {
+                            (position != home_pos && matches[home_pos].1 > 0.0)
+                                .then(|| workers[healthy[home_pos]].url().to_owned())
+                        })
+                } else {
+                    None
+                };
                 let peer_hint = self
                     .cell_topology
                     .filter_peer_hint(workers[healthy[position]].url(), raw_hint);

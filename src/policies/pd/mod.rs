@@ -1811,4 +1811,126 @@ mod tests {
         .unwrap();
         assert_eq!(unpinned.prefill.affinity_outcome, None);
     }
+
+    #[test]
+    fn token_weighted_cache_aware_sheds_heavy_prompt_and_emits_peer_l1_hint() {
+        use crate::policies::{CacheAwareConfig, CacheAwarePolicy, WorkerTokenInputs};
+
+        struct FixedTokenLoads(HashMap<PdEndpoint, StageLoad>);
+        impl PdReadLoad for FixedTokenLoads {
+            fn active_endpoints(&self) -> impl Iterator<Item = (Stage, &PdEndpoint)> {
+                std::iter::empty()
+            }
+            fn sample(&self, stage: Stage, endpoint: &PdEndpoint) -> StageLoad {
+                if stage == Stage::Prefill {
+                    self.0.get(endpoint).copied().unwrap_or(StageLoad {
+                        requests: 0,
+                        tokens: Some(0),
+                    })
+                } else {
+                    StageLoad {
+                        requests: 0,
+                        tokens: Some(0),
+                    }
+                }
+            }
+        }
+
+        let prefill: Vec<Arc<dyn Worker>> = vec![
+            Arc::new(BasicWorker::new(
+                "http://p0:8000".to_owned(),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            )),
+            Arc::new(BasicWorker::new(
+                "http://p1:8000".to_owned(),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            )),
+        ];
+        let decode: Vec<Arc<dyn Worker>> = vec![Arc::new(BasicWorker::new(
+            "http://d0:8000".to_owned(),
+            WorkerType::Decode,
+        ))];
+
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            cache_threshold: 0.3,
+            balance_abs_threshold: 12,
+            balance_rel_threshold: 1.5,
+            eviction_interval_secs: 0,
+            max_tree_size: 10_000,
+        })
+        .with_prefix_home(16, 4)
+        .with_prefill_load_token_unit(16_384);
+        let decode_policy = RoundRobinPolicy::new();
+
+        // Warm prefix on p0: both workers have 1 active request, p0 has 500k tokens (~30 units), p1 has 4k tokens (0 units).
+        let prompt: Vec<u32> = (1..=32).collect();
+        let mut inputs = WorkerTokenInputs::new();
+        inputs.insert("http://p0:8000".to_owned(), Arc::from([prompt.clone()]));
+        inputs.insert("http://p1:8000".to_owned(), Arc::from([prompt.clone()]));
+
+        // Seed p0 in the radix tree by running once with empty loads on [p0].
+        let seed_prepared = policy
+            .prepare_cache_selection(&prefill[..1], &inputs, Some("m"), None, None)
+            .unwrap();
+        let _ = policy.select_prepared(&prefill[..1], Some(&seed_prepared), "prefill", true);
+
+        let prepared = policy
+            .prepare_cache_selection(&prefill, &inputs, Some("m"), None, None)
+            .unwrap();
+
+        let mut map = HashMap::new();
+        map.insert(
+            PdEndpoint::for_worker(prefill[0].as_ref()),
+            StageLoad {
+                requests: 1,
+                tokens: Some(500_000),
+            },
+        );
+        map.insert(
+            PdEndpoint::for_worker(prefill[1].as_ref()),
+            StageLoad {
+                requests: 1,
+                tokens: Some(4_000),
+            },
+        );
+        let loads = FixedTokenLoads(map);
+        let context = PdRequestContext {
+            worker_pairs: None,
+            prefill_inputs: None,
+            model_id: Some("m"),
+            legacy_policy_input: None,
+            prefill_cache: Some(&prepared),
+            decode_cache: None,
+            headers: None,
+            affinity_key: None,
+            lora_name: None,
+            cache_salt: None,
+            prefill_pricing: None,
+            decode_pricing: None,
+            route: "/v1/chat/completions",
+            probe: false,
+        };
+
+        // Effective loads: p0 = 1 + 500_000/16_384 = 31, p1 = 1 + 0 = 1 -> imbalanced (31-1 > 12 and 31 > 1.5)!
+        // Must shed to p1 and emit X-Peer-L1-Hint pointing to warm owner p0.
+        let decision = select_pair(
+            &loads,
+            &prefill,
+            &decode,
+            &policy,
+            &decode_policy,
+            &context,
+            true,
+        )
+        .unwrap();
+        assert_eq!(decision.prefill.worker_index, 1);
+        assert_eq!(
+            decision.prefill_peer_hint.as_deref(),
+            Some("http://p0:8000")
+        );
+    }
 }

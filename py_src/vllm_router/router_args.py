@@ -139,6 +139,7 @@ class RouterArgs:
     cross_cell_peer_l1_hint: bool = False
     # Zero-network local canonical prefix keying for cache_aware; preserve positional slots.
     local_prefix_keying: bool = False
+    prefill_load_token_unit: int = 0
 
     @staticmethod
     def add_cli_args(
@@ -349,6 +350,13 @@ class RouterArgs:
             default=RouterArgs.local_prefix_keying,
             help="Use zero-network pure-Rust canonical local prefix keying for "
             "cache_aware routing instead of calling worker HTTP /render endpoints.",
+        )
+        parser.add_argument(
+            f"--{prefix}prefill-load-token-unit",
+            type=int,
+            default=RouterArgs.prefill_load_token_unit,
+            help="Token-weighted Prefill load unit for cache_aware P/D routing "
+            "(effective_load = active_requests + active_prefill_tokens / unit; 0 disables).",
         )
         parser.add_argument(
             f"--{prefix}session-affinity",

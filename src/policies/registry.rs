@@ -46,6 +46,9 @@ pub struct PolicyRegistry {
 
     /// Optional soft cell-affinity topology applied to `cache_aware` and `kv_aware` policies.
     cell_topology: Arc<CellTopology>,
+
+    /// Optional token-weighted Prefill load unit (`0` = disabled, request-count only).
+    prefill_load_token_unit: u64,
 }
 
 impl PolicyRegistry {
@@ -93,6 +96,27 @@ impl PolicyRegistry {
         prefix_home_load_slack: usize,
         cell_topology: Arc<CellTopology>,
     ) -> Self {
+        Self::new_with_options(
+            default_policy_config,
+            affinity_ttl,
+            prefix_home_tokens,
+            prefix_home_load_slack,
+            cell_topology,
+            0,
+        )
+    }
+
+    /// Create a policy registry with router-level KV-aware affinity TTL,
+    /// Prefix-Home settings, soft cell-affinity topology, and optional
+    /// token-weighted Prefill load projection.
+    pub fn new_with_options(
+        default_policy_config: PolicyConfig,
+        affinity_ttl: Option<Duration>,
+        prefix_home_tokens: usize,
+        prefix_home_load_slack: usize,
+        cell_topology: Arc<CellTopology>,
+        prefill_load_token_unit: u64,
+    ) -> Self {
         let kv_affinity_table = Arc::new(KvAffinityTable::with_ttl(affinity_ttl));
         let default_policy = Self::create_policy_from_config(
             &default_policy_config,
@@ -100,6 +124,7 @@ impl PolicyRegistry {
             prefix_home_tokens,
             prefix_home_load_slack,
             Arc::clone(&cell_topology),
+            prefill_load_token_unit,
         );
 
         Self {
@@ -113,7 +138,12 @@ impl PolicyRegistry {
             prefix_home_tokens,
             prefix_home_load_slack,
             cell_topology,
+            prefill_load_token_unit,
         }
+    }
+
+    pub fn prefill_load_token_unit(&self) -> u64 {
+        self.prefill_load_token_unit
     }
 
     pub fn prefix_home_tokens(&self) -> usize {
@@ -285,6 +315,7 @@ impl PolicyRegistry {
             "cache_aware" => Arc::new(
                 CacheAwarePolicy::new()
                     .with_prefix_home(self.prefix_home_tokens, self.prefix_home_load_slack)
+                    .with_prefill_load_token_unit(self.prefill_load_token_unit)
                     .with_cell_topology(Arc::clone(&self.cell_topology)),
             ),
             "kv_aware" => Arc::new(
@@ -312,6 +343,7 @@ impl PolicyRegistry {
         prefix_home_tokens: usize,
         prefix_home_load_slack: usize,
         cell_topology: Arc<CellTopology>,
+        prefill_load_token_unit: u64,
     ) -> Arc<dyn LoadBalancingPolicy> {
         match config {
             PolicyConfig::RoundRobin => Arc::new(RoundRobinPolicy::new()),
@@ -333,6 +365,7 @@ impl PolicyRegistry {
                 Arc::new(
                     CacheAwarePolicy::with_config(cache_config)
                         .with_prefix_home(prefix_home_tokens, prefix_home_load_slack)
+                        .with_prefill_load_token_unit(prefill_load_token_unit)
                         .with_cell_topology(cell_topology),
                 )
             }

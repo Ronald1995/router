@@ -57,6 +57,26 @@ impl PolicyFactory {
         prefix_home_load_slack: usize,
         cell_topology: Arc<CellTopology>,
     ) -> Arc<dyn LoadBalancingPolicy> {
+        Self::create_from_config_with_options(
+            config,
+            kv_affinity_table,
+            prefix_home_tokens,
+            prefix_home_load_slack,
+            cell_topology,
+            0,
+        )
+    }
+
+    /// Create a policy from configuration, wiring Prefix-Home, soft cell
+    /// topology, and optional token-weighted Prefill load projection.
+    pub fn create_from_config_with_options(
+        config: &PolicyConfig,
+        kv_affinity_table: Option<&Arc<KvAffinityTable>>,
+        prefix_home_tokens: usize,
+        prefix_home_load_slack: usize,
+        cell_topology: Arc<CellTopology>,
+        prefill_load_token_unit: u64,
+    ) -> Arc<dyn LoadBalancingPolicy> {
         match config {
             PolicyConfig::Random => Arc::new(RandomPolicy::new()),
             PolicyConfig::RoundRobin => Arc::new(RoundRobinPolicy::new()),
@@ -78,6 +98,7 @@ impl PolicyFactory {
                 Arc::new(
                     CacheAwarePolicy::with_config(config)
                         .with_prefix_home(prefix_home_tokens, prefix_home_load_slack)
+                        .with_prefill_load_token_unit(prefill_load_token_unit)
                         .with_cell_topology(cell_topology),
                 )
             }

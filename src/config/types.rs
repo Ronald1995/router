@@ -157,6 +157,11 @@ pub struct RouterConfig {
     /// timeouts under burst concurrency (`kv_aware` is unaffected).
     #[serde(default)]
     pub local_prefix_keying: bool,
+    /// Optional token-weighted Prefill load unit for `cache_aware` P/D routing
+    /// (`effective_load = active_requests + active_prefill_tokens / unit`).
+    /// `0` (default) preserves pure request-count load balancing.
+    #[serde(default)]
+    pub prefill_load_token_unit: u64,
     /// Hard pin in front of a stateless `--policy`. Off leaves current launch lines unchanged.
     #[serde(default)]
     pub session_affinity: SessionAffinityMode,
@@ -1546,6 +1551,7 @@ impl Default for RouterConfig {
             cell_groups: HashMap::new(),
             cross_cell_peer_l1_hint: false,
             local_prefix_keying: false,
+            prefill_load_token_unit: 0,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
@@ -1836,8 +1842,11 @@ mod tests {
         assert!(!omitted.local_prefix_keying);
 
         value["local_prefix_keying"] = serde_json::json!(true);
+        value["prefill_load_token_unit"] = serde_json::json!(16384);
         let configured: RouterConfig = serde_json::from_value(value).unwrap();
         assert!(configured.local_prefix_keying);
+        assert_eq!(configured.prefill_load_token_unit, 16384);
+        assert_eq!(omitted.prefill_load_token_unit, 0);
     }
 
     #[test]
@@ -2648,6 +2657,7 @@ mod tests {
             cell_groups: HashMap::new(),
             cross_cell_peer_l1_hint: false,
             local_prefix_keying: false,
+            prefill_load_token_unit: 0,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
@@ -2735,6 +2745,7 @@ mod tests {
             cell_groups: HashMap::new(),
             cross_cell_peer_l1_hint: false,
             local_prefix_keying: false,
+            prefill_load_token_unit: 0,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
@@ -2819,6 +2830,7 @@ mod tests {
             cell_groups: HashMap::new(),
             cross_cell_peer_l1_hint: false,
             local_prefix_keying: false,
+            prefill_load_token_unit: 0,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,

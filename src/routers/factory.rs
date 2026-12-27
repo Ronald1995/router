@@ -90,12 +90,14 @@ impl RouterFactory {
         let prefix_home_tokens = ctx.policy_registry.prefix_home_tokens();
         let prefix_home_load_slack = ctx.policy_registry.prefix_home_load_slack();
         let cell_topology = ctx.policy_registry.cell_topology();
-        let prefill_policy = PolicyFactory::create_from_config_with_topology(
+        let prefill_load_token_unit = ctx.policy_registry.prefill_load_token_unit();
+        let prefill_policy = PolicyFactory::create_from_config_with_options(
             prefill_policy_config.unwrap_or(main_policy_config),
             Some(&kv_affinity_table),
             prefix_home_tokens,
             prefix_home_load_slack,
             Arc::clone(&cell_topology),
+            prefill_load_token_unit,
         );
         let decode_policy = PolicyFactory::create_from_config_with_topology(
             decode_policy_config.unwrap_or(main_policy_config),

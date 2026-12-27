@@ -79,6 +79,7 @@ struct Router {
     cell_group: Vec<String>,
     cross_cell_peer_l1_hint: bool,
     local_prefix_keying: bool,
+    prefill_load_token_unit: u64,
     session_affinity: config::SessionAffinityMode,
     session_affinity_ttl_secs: u64,
     prefix_preparation_timeout_ms: u64,
@@ -328,6 +329,7 @@ impl Router {
             cell_groups: config::parse_cell_groups(&self.cell_group)?,
             cross_cell_peer_l1_hint: self.cross_cell_peer_l1_hint,
             local_prefix_keying: self.local_prefix_keying,
+            prefill_load_token_unit: self.prefill_load_token_unit,
             session_affinity: self.session_affinity,
             session_affinity_ttl_secs: self.session_affinity_ttl_secs,
             prefix_preparation_timeout_ms: self.prefix_preparation_timeout_ms,
@@ -478,7 +480,8 @@ impl Router {
         enable_peer_l1_hint = false,
         cell_group = vec![],
         cross_cell_peer_l1_hint = false,
-        local_prefix_keying = false
+        local_prefix_keying = false,
+        prefill_load_token_unit = 0
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -580,6 +583,7 @@ impl Router {
         cell_group: Vec<String>,
         cross_cell_peer_l1_hint: bool,
         local_prefix_keying: bool,
+        prefill_load_token_unit: u64,
     ) -> PyResult<Self> {
         use clap::ValueEnum;
         let worker_metric_label = config::WorkerMetricLabel::from_str(&worker_metric_label, false)
@@ -625,6 +629,7 @@ impl Router {
             cell_group,
             cross_cell_peer_l1_hint,
             local_prefix_keying,
+            prefill_load_token_unit,
             session_affinity,
             session_affinity_ttl_secs,
             prefix_preparation_timeout_ms,

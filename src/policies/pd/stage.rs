@@ -44,12 +44,24 @@ pub(super) fn select_stage_with_hint(
     // unknown work. Sample once for both the fallback and token paths.
     let unknown_work = samples.iter().any(|sample| sample.tokens.is_none());
     let decode_tokens_known = stage == Stage::Decode && kv_aware && !unknown_work;
+    let prefill_token_unit = if stage == Stage::Prefill && !unknown_work {
+        policy
+            .as_any()
+            .downcast_ref::<crate::policies::CacheAwarePolicy>()
+            .map(|cache| cache.prefill_load_token_unit())
+            .unwrap_or(0)
+    } else {
+        0
+    };
     let projected: Vec<_> = indices
         .iter()
         .zip(&samples)
         .map(|(&index, sample)| {
             let load = if decode_tokens_known {
                 sample.tokens.unwrap_or_default() as usize
+            } else if prefill_token_unit > 0 {
+                let token_units = (sample.tokens.unwrap_or_default() / prefill_token_unit) as usize;
+                sample.requests.saturating_add(token_units)
             } else {
                 sample.requests
             };

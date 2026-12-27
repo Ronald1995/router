@@ -95,7 +95,7 @@ impl AppContext {
             &router_config.cell_groups,
             router_config.cross_cell_peer_l1_hint,
         ));
-        let policy_registry = PolicyRegistry::new_with_topology(
+        let policy_registry = PolicyRegistry::new_with_options(
             router_config.policy.clone(),
             router_config
                 .kv_aware_session_affinity_ttl_secs
@@ -103,6 +103,7 @@ impl AppContext {
             router_config.prefix_home_tokens,
             router_config.prefix_home_load_slack,
             cell_topology,
+            router_config.prefill_load_token_unit,
         );
         let policy_registry = Arc::new(match router_config.session_affinity {
             crate::config::SessionAffinityMode::Hard
