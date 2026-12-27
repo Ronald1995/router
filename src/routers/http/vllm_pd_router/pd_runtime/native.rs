@@ -196,14 +196,36 @@ impl PdRuntime {
             route: path,
             probe: false,
         };
+        let session_pin_key = {
+            let pin = self.policy_registry.session_affinity();
+            (pin.is_enabled()
+                && crate::session_affinity::SessionAffinity::applies(prefill_policy.name()))
+            .then(|| {
+                crate::request_identity::resolve_affinity_identity(
+                    headers,
+                    crate::request_identity::IdentityFields::from_body(request),
+                )
+                .ok()
+                .flatten()
+                .map(|id| {
+                    crate::session_affinity::pin_key(
+                        id.source.as_str(),
+                        &id.program_id,
+                        model_id.unwrap_or(""),
+                    )
+                })
+            })
+            .flatten()
+        };
         // Existing deployments configure a common connector. Discovery parses
         // registrations with that connector; no new pair compatibility is
         // inferred from KV overlap or DP rank equality.
-        let (selection, attempt) = self.pd_router.select_and_admit_with(
+        let (selection, attempt) = self.pd_router.select_and_admit_with_session(
             prefill_workers,
             decode_workers,
             &context,
             defer_decode,
+            session_pin_key.as_deref(),
         )?;
         Some(Admission {
             selection,
@@ -290,6 +312,7 @@ impl PdRuntime {
                 path,
                 None,
             )
+            .with_prefill_url(prefill_worker.url())
         });
         match self
             .process_vllm_two_stage_request(
@@ -392,6 +415,7 @@ impl PdRuntime {
                     path,
                     None,
                 )
+                .with_prefill_url(prefill_worker.url())
             });
 
             debug!(

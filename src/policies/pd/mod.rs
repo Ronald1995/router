@@ -18,9 +18,10 @@ use self::worker::with_sampled_load;
 use crate::core::Worker;
 use crate::kv_decision::{KvDecisionStage, KvDecisionTrace};
 use crate::policies::{
-    kv_aware_ops, policy_cell_topology, policy_prefix_home_load_slack, LoadBalancingPolicy,
-    RequestHeaders,
+    cache_aware_policy, kv_aware_ops, policy_cell_topology, policy_prefix_home_load_slack,
+    CellTopology, LoadBalancingPolicy, RequestHeaders,
 };
+use crate::session_affinity::{AffinityOutcome, SessionAffinity};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -96,8 +97,48 @@ impl<'a, 'b> Eligibility<'a, 'b> {
     }
 }
 
+/// Narrow eligible Decode indices to workers in `prefill_cell` when at least
+/// one healthy Decode exists in that cell and its minimum occupancy stays
+/// within `slack` of the global Decode minimum; otherwise spill over to all
+/// eligible Decode workers.
+fn narrow_decode_indices_to_cell(
+    loads: &impl PdReadLoad,
+    decode_workers: &[Arc<dyn Worker>],
+    decode_endpoints: &[PdEndpoint],
+    decode_indices: Vec<usize>,
+    topology: &CellTopology,
+    prefill_cell: &str,
+    slack: usize,
+) -> Vec<usize> {
+    let same_cell: Vec<usize> = decode_indices
+        .iter()
+        .copied()
+        .filter(|&d| topology.cell_of(decode_workers[d].as_ref()) == Some(prefill_cell))
+        .collect();
+    if same_cell.is_empty() || same_cell.len() == decode_indices.len() {
+        return decode_indices;
+    }
+    let global_min = decode_indices
+        .iter()
+        .map(|&d| loads.sample(Stage::Decode, &decode_endpoints[d]).requests)
+        .min()
+        .unwrap_or(0);
+    let cell_min = same_cell
+        .iter()
+        .map(|&d| loads.sample(Stage::Decode, &decode_endpoints[d]).requests)
+        .min()
+        .unwrap_or(usize::MAX);
+    if cell_min <= global_min.saturating_add(slack) {
+        same_cell
+    } else {
+        decode_indices
+    }
+}
+
 /// Admission decision over the supplied load snapshot. Legacy policies
 /// retain their own selection semantics and text/header inputs.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(crate) fn select_pair(
     loads: &impl PdReadLoad,
     prefill_workers: &[Arc<dyn Worker>],
@@ -106,6 +147,33 @@ pub(crate) fn select_pair(
     decode_policy: &dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
     bind_decode: bool,
+) -> Option<ObservedPdSelection> {
+    select_pair_with_session(
+        loads,
+        prefill_workers,
+        decode_workers,
+        prefill_policy,
+        decode_policy,
+        None,
+        context,
+        bind_decode,
+        None,
+    )
+}
+
+/// Admission decision over the supplied load snapshot with optional router-level
+/// cell topology and hard session affinity for stateless Prefill policies.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_pair_with_session(
+    loads: &impl PdReadLoad,
+    prefill_workers: &[Arc<dyn Worker>],
+    decode_workers: &[Arc<dyn Worker>],
+    prefill_policy: &dyn LoadBalancingPolicy,
+    decode_policy: &dyn LoadBalancingPolicy,
+    cell_topology: Option<&CellTopology>,
+    context: &PdRequestContext<'_>,
+    bind_decode: bool,
+    session_pin: Option<(&SessionAffinity, Option<&str>)>,
 ) -> Option<ObservedPdSelection> {
     let eligibility = Eligibility::new(loads, context);
     let (prefill_endpoints, mut prefill_indices) =
@@ -121,15 +189,105 @@ pub(crate) fn select_pair(
     if prefill_indices.is_empty() || decode_indices.is_empty() {
         return None;
     }
-    let (prefill, prefill_receipt, prefill_peer_hint) = select_stage_with_hint(
-        loads,
-        Stage::Prefill,
-        prefill_workers,
-        &prefill_endpoints,
-        &prefill_indices,
-        prefill_policy,
-        context,
-    )?;
+    let active_pin = session_pin.filter(|(pin, _)| {
+        pin.is_enabled() && !context.probe && SessionAffinity::applies(prefill_policy.name())
+    });
+    let (prefill, prefill_receipt, prefill_peer_hint) =
+        if let Some((pin, session_key)) = active_pin {
+            let eligible_prefill: Vec<Arc<dyn Worker>> = prefill_indices
+                .iter()
+                .map(|&idx| prefill_workers[idx].clone())
+                .collect();
+            let mut picked_result = None;
+            let (local_pos, outcome) = pin.route(
+                session_key,
+                &eligible_prefill,
+                &[],
+                prefill_policy.ranks_by_load(),
+                |counts| {
+                    if let Some(counts) = counts.filter(|_| prefill_policy.ranks_by_load()) {
+                        let count_loads: Vec<_> = eligible_prefill
+                            .iter()
+                            .enumerate()
+                            .map(|(pos, worker)| (pos, counts.get(worker.as_ref())))
+                            .collect();
+                        let pos =
+                            prefill_policy.select_by_loads(&eligible_prefill, &count_loads)?;
+                        let worker_index = prefill_indices[pos];
+                        let decision = StageDecision {
+                            fallback_reason: None,
+                            credited_prefix_tokens: None,
+                            worker_index,
+                            endpoint: prefill_endpoints[worker_index].clone(),
+                            score: None,
+                            new_prefill_tokens: None,
+                            affinity_outcome: None,
+                            affinity: None,
+                        };
+                        picked_result = Some((decision, None, None));
+                        return Some(pos);
+                    }
+                    let (decision, receipt, hint) = select_stage_with_hint(
+                        loads,
+                        Stage::Prefill,
+                        prefill_workers,
+                        &prefill_endpoints,
+                        &prefill_indices,
+                        prefill_policy,
+                        context,
+                    )?;
+                    let pos = prefill_indices
+                        .iter()
+                        .position(|&idx| idx == decision.worker_index)?;
+                    picked_result = Some((decision, receipt, hint));
+                    Some(pos)
+                },
+            )?;
+            if outcome == AffinityOutcome::StickyHit {
+                let worker_index = prefill_indices[local_pos];
+                let worker = &prefill_workers[worker_index];
+                if let (Some(cache), Some(prepared)) =
+                    (cache_aware_policy(prefill_policy), context.prefill_cache)
+                {
+                    cache.record_prepared(prepared, worker.as_ref());
+                }
+                worker.record_processed_policy_decision(prefill_policy.name());
+                (
+                    StageDecision {
+                        fallback_reason: None,
+                        credited_prefix_tokens: None,
+                        worker_index,
+                        endpoint: prefill_endpoints[worker_index].clone(),
+                        score: None,
+                        new_prefill_tokens: None,
+                        affinity_outcome: Some("sticky_hit"),
+                        affinity: None,
+                    },
+                    None,
+                    None,
+                )
+            } else {
+                let (mut decision, receipt, hint) = picked_result?;
+                decision.affinity_outcome = match outcome {
+                    AffinityOutcome::Bind => Some("bind"),
+                    AffinityOutcome::Rebind => Some("rebind"),
+                    AffinityOutcome::RetryBypass => Some("retry_bypass"),
+                    AffinityOutcome::NoSession => None,
+                    AffinityOutcome::StickyHit => unreachable!(),
+                };
+                (decision, receipt, hint)
+            }
+        } else {
+            select_stage_with_hint(
+                loads,
+                Stage::Prefill,
+                prefill_workers,
+                &prefill_endpoints,
+                &prefill_indices,
+                prefill_policy,
+                context,
+            )?
+        };
     // Prefill scoring runs after the pair filter and can race a Decode
     // breaker opening. Keep the same pool order, including for provisional D.
     decode_indices.retain(|&index| decode_workers[index].is_available());
@@ -144,33 +302,23 @@ pub(crate) fn select_pair(
     // the chosen Prefill belongs to a cell that has healthy Decode workers
     // within load slack of the global Decode minimum, keep Decode inside the
     // same cell; otherwise spill over across all eligible Decode workers.
-    if let Some(topology) = policy_cell_topology(prefill_policy)
-        .or_else(|| policy_cell_topology(decode_policy))
+    if let Some(topology) = cell_topology
         .filter(|topo| !topo.is_empty())
+        .or_else(|| policy_cell_topology(prefill_policy).filter(|topo| !topo.is_empty()))
+        .or_else(|| policy_cell_topology(decode_policy).filter(|topo| !topo.is_empty()))
     {
         if let Some(prefill_cell) = topology.cell_of(prefill_workers[prefill.worker_index].as_ref())
         {
-            let same_cell: Vec<usize> = decode_indices
-                .iter()
-                .copied()
-                .filter(|&d| topology.cell_of(decode_workers[d].as_ref()) == Some(prefill_cell))
-                .collect();
-            if !same_cell.is_empty() && same_cell.len() < decode_indices.len() {
-                let global_min = decode_indices
-                    .iter()
-                    .map(|&d| loads.sample(Stage::Decode, &decode_endpoints[d]).requests)
-                    .min()
-                    .unwrap_or(0);
-                let cell_min = same_cell
-                    .iter()
-                    .map(|&d| loads.sample(Stage::Decode, &decode_endpoints[d]).requests)
-                    .min()
-                    .unwrap_or(usize::MAX);
-                let slack = policy_prefix_home_load_slack(prefill_policy);
-                if cell_min <= global_min.saturating_add(slack) {
-                    decode_indices = same_cell;
-                }
-            }
+            let slack = policy_prefix_home_load_slack(prefill_policy);
+            decode_indices = narrow_decode_indices_to_cell(
+                loads,
+                decode_workers,
+                &decode_endpoints,
+                decode_indices,
+                topology,
+                prefill_cell,
+                slack,
+            );
         }
     }
     let (decode, decode_receipt) = if bind_decode {
@@ -233,15 +381,57 @@ fn provisional_decode(
 /// Used by the deferred commitment: the request has already been admitted for
 /// Prefill, and the decode target is chosen when the decode request is about to
 /// be sent.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(crate) fn select_decode(
     loads: &impl PdReadLoad,
     decode_workers: &[Arc<dyn Worker>],
     decode_policy: &dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
 ) -> Option<ObservedStageDecision> {
-    let (endpoints, indices) = Eligibility::new(loads, context).pool(Stage::Decode, decode_workers);
+    select_decode_for_prefill(loads, decode_workers, decode_policy, None, None, None, context)
+}
+
+/// Re-select the decode stage against a live load snapshot while preserving
+/// soft intra-cell P -> D affinity when `--cell-group` is configured.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_decode_for_prefill(
+    loads: &impl PdReadLoad,
+    decode_workers: &[Arc<dyn Worker>],
+    decode_policy: &dyn LoadBalancingPolicy,
+    prefill_policy: Option<&dyn LoadBalancingPolicy>,
+    cell_topology: Option<&CellTopology>,
+    prefill_url: Option<&str>,
+    context: &PdRequestContext<'_>,
+) -> Option<ObservedStageDecision> {
+    let (endpoints, mut indices) =
+        Eligibility::new(loads, context).pool(Stage::Decode, decode_workers);
     if indices.is_empty() {
         return None;
+    }
+    if let Some(topology) = cell_topology
+        .filter(|topo| !topo.is_empty())
+        .or_else(|| {
+            prefill_policy
+                .and_then(policy_cell_topology)
+                .filter(|topo| !topo.is_empty())
+        })
+        .or_else(|| policy_cell_topology(decode_policy).filter(|topo| !topo.is_empty()))
+    {
+        if let Some(prefill_cell) = prefill_url.and_then(|url| topology.cell_of_url(url)) {
+            let slack = prefill_policy
+                .map(policy_prefix_home_load_slack)
+                .unwrap_or_else(|| policy_prefix_home_load_slack(decode_policy));
+            indices = narrow_decode_indices_to_cell(
+                loads,
+                decode_workers,
+                &endpoints,
+                indices,
+                topology,
+                prefill_cell,
+                slack,
+            );
+        }
     }
     select_stage(
         loads,
@@ -1407,5 +1597,218 @@ mod tests {
             ),
             "missing prefill pinned metric in:\n{rendered}"
         );
+    }
+
+    #[test]
+    fn select_decode_for_prefill_keeps_decode_in_prefill_cell_and_spills_on_overload() {
+        use crate::policies::CellTopology;
+        use std::collections::HashMap;
+
+        struct MapLoads {
+            loads: HashMap<PdEndpoint, usize>,
+        }
+
+        impl PdReadLoad for MapLoads {
+            fn active_endpoints(&self) -> impl Iterator<Item = (Stage, &PdEndpoint)> {
+                std::iter::empty()
+            }
+
+            fn sample(&self, _stage: Stage, endpoint: &PdEndpoint) -> StageLoad {
+                StageLoad {
+                    requests: self.loads.get(endpoint).copied().unwrap_or(0),
+                    tokens: None,
+                }
+            }
+        }
+
+        let mut groups = HashMap::new();
+        groups.insert(
+            "cell0".to_owned(),
+            vec!["http://p0:8000".to_owned(), "http://d0:8001".to_owned()],
+        );
+        groups.insert(
+            "cell1".to_owned(),
+            vec!["http://p1:8000".to_owned(), "http://d1:8001".to_owned()],
+        );
+        let topo = CellTopology::from_groups(&groups, false);
+        let prefill_policy = crate::policies::CacheAwarePolicy::new()
+            .with_prefix_home(4, 1)
+            .with_cell_topology(Arc::new(topo.clone()));
+        let decode_policy = LeastLoadPolicy::new();
+        let decode = [worker("http://d0:8001"), worker("http://d1:8001")];
+        let context = PdRequestContext {
+            worker_pairs: None,
+            prefill_inputs: None,
+            model_id: None,
+            legacy_policy_input: None,
+            prefill_cache: None,
+            decode_cache: None,
+            headers: None,
+            affinity_key: None,
+            lora_name: None,
+            cache_salt: None,
+            prefill_pricing: None,
+            decode_pricing: None,
+            route: "/v1/completions",
+            probe: false,
+        };
+
+        // 1. Local cell Decode d0 has load 1 vs remote d1 load 0 (within slack=1):
+        // deferred decode selection stays inside Prefill's cell0.
+        let mut within_slack = HashMap::new();
+        within_slack.insert(PdEndpoint::for_worker(decode[0].as_ref()), 1);
+        let (local_pick, _) = select_decode_for_prefill(
+            &MapLoads {
+                loads: within_slack,
+            },
+            &decode,
+            &decode_policy,
+            Some(&prefill_policy),
+            Some(&topo),
+            Some("http://p0:8000"),
+            &context,
+        )
+        .unwrap();
+        assert_eq!(local_pick.worker_index, 0);
+
+        // 2. Local cell Decode d0 overloaded (load 5 > global_min 0 + slack 1):
+        // spills over to remote cell1 Decode d1.
+        let mut overloaded = HashMap::new();
+        overloaded.insert(PdEndpoint::for_worker(decode[0].as_ref()), 5);
+        let (spill_pick, _) = select_decode_for_prefill(
+            &MapLoads { loads: overloaded },
+            &decode,
+            &decode_policy,
+            Some(&prefill_policy),
+            Some(&topo),
+            Some("http://p0:8000"),
+            &context,
+        )
+        .unwrap();
+        assert_eq!(spill_pick.worker_index, 1);
+
+        // 3. Local cell Decode d0 unhealthy: spills cleanly to d1.
+        decode[0].set_healthy(false);
+        let (unhealthy_spill, _) = select_decode_for_prefill(
+            &MapLoads {
+                loads: HashMap::new(),
+            },
+            &decode,
+            &decode_policy,
+            Some(&prefill_policy),
+            Some(&topo),
+            Some("http://p0:8000"),
+            &context,
+        )
+        .unwrap();
+        assert_eq!(unhealthy_spill.worker_index, 1);
+    }
+
+    #[test]
+    fn select_pair_with_session_pins_prefill_and_rebinds_on_unhealthy() {
+        use crate::policies::RoundRobinPolicy;
+        use crate::session_affinity::SessionAffinity;
+
+        struct EmptyLoads;
+        impl PdReadLoad for EmptyLoads {
+            fn active_endpoints(&self) -> impl Iterator<Item = (Stage, &PdEndpoint)> {
+                std::iter::empty()
+            }
+
+            fn sample(&self, _stage: Stage, _endpoint: &PdEndpoint) -> StageLoad {
+                StageLoad {
+                    requests: 0,
+                    tokens: None,
+                }
+            }
+        }
+
+        let prefill = [worker("http://sp0:8000"), worker("http://sp1:8000")];
+        let decode = [worker("http://sd0:8001")];
+        let prefill_policy = RoundRobinPolicy::new();
+        let decode_policy = LeastLoadPolicy::new();
+        let pin = SessionAffinity::hard(60);
+        let context = PdRequestContext {
+            worker_pairs: None,
+            prefill_inputs: None,
+            model_id: None,
+            legacy_policy_input: None,
+            prefill_cache: None,
+            decode_cache: None,
+            headers: None,
+            affinity_key: None,
+            lora_name: None,
+            cache_salt: None,
+            prefill_pricing: None,
+            decode_pricing: None,
+            route: "/v1/completions",
+            probe: false,
+        };
+
+        // 1. First request binds session "s1" to p0.
+        let first = select_pair_with_session(
+            &EmptyLoads,
+            &prefill,
+            &decode,
+            &prefill_policy,
+            &decode_policy,
+            None,
+            &context,
+            true,
+            Some((&pin, Some("s1"))),
+        )
+        .unwrap();
+        assert_eq!(first.prefill.worker_index, 0);
+        assert_eq!(first.prefill.affinity_outcome, Some("bind"));
+
+        // 2. Second request for "s1" sticks to p0 instead of round-robining to p1.
+        let second = select_pair_with_session(
+            &EmptyLoads,
+            &prefill,
+            &decode,
+            &prefill_policy,
+            &decode_policy,
+            None,
+            &context,
+            true,
+            Some((&pin, Some("s1"))),
+        )
+        .unwrap();
+        assert_eq!(second.prefill.worker_index, 0);
+        assert_eq!(second.prefill.affinity_outcome, Some("sticky_hit"));
+
+        // 3. Mark p0 unhealthy -> "s1" cleanly rebinds to p1.
+        prefill[0].set_healthy(false);
+        let rebound = select_pair_with_session(
+            &EmptyLoads,
+            &prefill,
+            &decode,
+            &prefill_policy,
+            &decode_policy,
+            None,
+            &context,
+            true,
+            Some((&pin, Some("s1"))),
+        )
+        .unwrap();
+        assert_eq!(rebound.prefill.worker_index, 1);
+        assert_eq!(rebound.prefill.affinity_outcome, Some("rebind"));
+
+        // 4. Disabled session affinity leaves affinity_outcome as None.
+        prefill[0].set_healthy(true);
+        let off = SessionAffinity::off();
+        let unpinned = select_pair_with_session(
+            &EmptyLoads,
+            &prefill,
+            &decode,
+            &prefill_policy,
+            &decode_policy,
+            None,
+            &context,
+            true,
+            Some((&off, Some("s1"))),
+        )
+        .unwrap();
+        assert_eq!(unpinned.prefill.affinity_outcome, None);
     }
 }

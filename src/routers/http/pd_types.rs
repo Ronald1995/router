@@ -305,13 +305,13 @@ impl PdLoadManager {
         let attempt = PdAttempt(Arc::new(AttemptInner {
             admitted_at: now,
             loads: self.loads.clone(),
-            prefill: selection.prefill.endpoint.clone(),
             prefill_trace: selection.prefill_trace.clone(),
             observation: KvRouteAttempt::for_http(prediction, &prefill.endpoint.http_url),
             decode_prompt_tokens: prompt,
             state: Mutex::new(AttemptState {
                 draining_prefill: false,
                 draining_decode: false,
+                prefill_endpoint: selection.prefill.endpoint.clone(),
                 prefill_worker: None,
                 decode_worker: None,
                 prefill: true,
@@ -423,7 +423,6 @@ impl PdLoadManager {
         let attempt = PdAttempt(Arc::new(AttemptInner {
             admitted_at: std::time::Instant::now(),
             loads: self.loads.clone(),
-            prefill,
             prefill_trace,
             observation: None,
             // The prompt length is unknown here, so the Decode charge is
@@ -433,6 +432,7 @@ impl PdLoadManager {
             state: Mutex::new(AttemptState {
                 draining_prefill: false,
                 draining_decode: false,
+                prefill_endpoint: prefill,
                 prefill_worker: local_append.then(|| prefill_worker.clone()),
                 decode_worker: None,
                 prefill: !local_append,
@@ -463,6 +463,8 @@ struct AttemptState {
     decode_trace: Option<KvDecisionTrace>,
     draining_prefill: bool,
     draining_decode: bool,
+    /// Active Prefill endpoint; updated if Stage-1 retries on an alternate worker.
+    prefill_endpoint: PdEndpoint,
     // Attach and finish use the same lock, so delayed or duplicate attachment
     // cannot leave a charge that the attempt has already finished releasing.
     prefill_worker: Option<Arc<dyn Worker>>,
@@ -483,7 +485,6 @@ struct AttemptInner {
     observation: Option<Arc<KvRouteAttempt>>,
     admitted_at: std::time::Instant,
     loads: Arc<Mutex<Loads>>,
-    prefill: PdEndpoint,
     prefill_trace: Option<KvDecisionTrace>,
     /// Prompt length this attempt will hold on a Decode engine, counted once per request:
     /// the request's sequences share one copy of those blocks. `None` when the prompt was
@@ -519,10 +520,10 @@ impl AttemptInner {
             return;
         }
         let mut loads = self.loads.lock();
-        let key = (Stage::Prefill, self.prefill.clone());
+        let key = (Stage::Prefill, state.prefill_endpoint.clone());
         if let Some(load) = loads.get_mut(&key) {
             load.release_prefill(state.prefill_tokens);
-            load.publish(Stage::Prefill, &self.prefill);
+            load.publish(Stage::Prefill, &state.prefill_endpoint);
             if load.idle() {
                 loads.remove(&key);
             }
@@ -639,7 +640,6 @@ impl std::fmt::Debug for AttemptInner {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("AttemptInner")
-            .field("prefill", &self.prefill)
             .field("state", &self.state)
             .finish()
     }
@@ -686,13 +686,54 @@ impl PdAttempt {
             return;
         }
         let mut loads = self.0.loads.lock();
-        let Some(load) = loads.get_mut(&(Stage::Prefill, self.0.prefill.clone())) else {
+        let endpoint = state.prefill_endpoint.clone();
+        let Some(load) = loads.get_mut(&(Stage::Prefill, endpoint.clone())) else {
             return;
         };
         if load.restate_prefill(state.prefill_tokens, remaining) {
             state.prefill_tokens = Some(remaining);
-            load.publish(Stage::Prefill, &self.0.prefill);
+            load.publish(Stage::Prefill, &endpoint);
         }
+    }
+
+    pub(super) fn prefill_endpoint(&self) -> PdEndpoint {
+        self.0.state.lock().prefill_endpoint.clone()
+    }
+
+    /// Transfer active Prefill occupancy to an alternate worker on a Stage-1
+    /// connect retry so load accounting and cleanup stay exact.
+    pub(super) fn switch_prefill_worker(&self, next_worker: Arc<dyn Worker>) -> bool {
+        let mut state = self.0.state.lock();
+        if !state.prefill {
+            return false;
+        }
+        let old_endpoint = state.prefill_endpoint.clone();
+        let next_endpoint = PdEndpoint::for_worker(next_worker.as_ref());
+        let tokens = state.prefill_tokens;
+        let mut loads = self.0.loads.lock();
+        let old_key = (Stage::Prefill, old_endpoint.clone());
+        if let Some(load) = loads.get_mut(&old_key) {
+            load.release_prefill(tokens);
+            load.publish(Stage::Prefill, &old_endpoint);
+            if load.idle() {
+                loads.remove(&old_key);
+            }
+        }
+        let next_load = loads
+            .entry((Stage::Prefill, next_endpoint.clone()))
+            .or_default();
+        state.prefill_tokens = next_load.charge_prefill(tokens);
+        next_load.publish(Stage::Prefill, &next_endpoint);
+        drop(loads);
+
+        if let Some(prev) = state.prefill_worker.as_ref() {
+            prev.decrement_load();
+        }
+        next_worker.increment_load();
+        next_worker.increment_processed();
+        state.prefill_endpoint = next_endpoint;
+        state.prefill_worker = Some(next_worker);
+        true
     }
 
     pub(super) fn kv_observation(&self) -> Option<&Arc<KvRouteAttempt>> {
@@ -763,7 +804,7 @@ impl PdAttempt {
             return false;
         };
         let mut loads = self.0.loads.lock();
-        let key = &self.0.prefill;
+        let key = &state.prefill_endpoint;
         let load = loads.entry((Stage::Prefill, key.clone())).or_default();
         load.prefill_requests += 1;
         load.unknown_prefill_requests += 1;

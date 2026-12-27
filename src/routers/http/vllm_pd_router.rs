@@ -167,6 +167,8 @@ pub(super) struct DecodeCommitInput {
     pub pool: DecodePoolSource,
     /// Admission-time provisional pick, used only for the changed counter.
     pub provisional_endpoint: PdEndpoint,
+    /// Selected Prefill worker URL for soft intra-cell P -> D affinity.
+    pub prefill_url: Option<String>,
     /// Admission-time token inputs, reused to refresh cache matches at dispatch.
     pub decode_tokens: Option<WorkerTokenInputs>,
     /// Prompts admission already tokenized for the policy.
@@ -194,6 +196,7 @@ impl DecodeCommitInput {
         Self {
             pool,
             provisional_endpoint,
+            prefill_url: None,
             decode_tokens,
             router_prompts,
             affinity_key,
@@ -208,6 +211,11 @@ impl DecodeCommitInput {
                 .map(str::to_owned),
             route: route.to_string(),
         }
+    }
+
+    fn with_prefill_url(mut self, prefill_url: impl Into<String>) -> Self {
+        self.prefill_url = Some(prefill_url.into());
+        self
     }
 }
 
@@ -1291,6 +1299,43 @@ impl PdRuntime {
                     Vec::new()
                 }),
         }
+    }
+
+    /// Pick a least-loaded healthy alternate HTTP Prefill worker on a different
+    /// base URL when Stage-1 fails to connect to `failed`.
+    fn pick_alternate_prefill(
+        &self,
+        failed: &dyn Worker,
+        model_id: Option<&str>,
+    ) -> Option<Arc<dyn Worker>> {
+        let all = if self.use_discovery {
+            self.discovery_candidates(
+                self.service_registry
+                    .get_instance_snapshots(ServiceType::Prefill),
+                ServiceType::Prefill,
+            )
+            .unwrap_or_default()
+        } else {
+            self.pd_router.worker_registry.get_prefill_workers()
+        };
+        let candidates: Vec<Arc<dyn Worker>> = all
+            .into_iter()
+            .filter(|w| {
+                w.base_url() != failed.base_url()
+                    && !crate::backend::is_grpc_url(w.url())
+                    && w.is_available()
+                    && pd::model_eligible(w.as_ref(), model_id)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let loads = self.pd_router.pd_load.prefill_loads(&candidates);
+        candidates
+            .into_iter()
+            .zip(loads)
+            .min_by(|(a, a_load), (b, b_load)| a_load.cmp(b_load).then_with(|| a.url().cmp(b.url())))
+            .map(|(worker, _)| worker)
     }
 
     fn discovered_base_url(address: &str) -> String {
@@ -8678,5 +8723,262 @@ mod tests {
                 "X-Peer-L1-Hint must never be sent to decode"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn circuit_breaker_records_prefill_and_decode_outcomes() {
+        let cb_cfg = crate::core::CircuitBreakerConfig {
+            failure_threshold: 2,
+            ..Default::default()
+        };
+
+        // 1. Prefill 500s open Prefill's circuit breaker after 2 failures.
+        let bad_prefill_url = spawn_test_server(
+            axum::Router::new().fallback(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+        )
+        .await;
+        let ok_decode_url = spawn_test_server(axum::Router::new().fallback(|| async {
+            axum::Json(json!({
+                "id": "cmpl-test",
+                "object": "text_completion",
+                "choices": [{"text": "ok"}]
+            }))
+        }))
+        .await;
+        let bad_prefill: Arc<dyn Worker> = Arc::new(
+            BasicWorker::new(
+                bad_prefill_url,
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            )
+            .with_circuit_breaker_config(cb_cfg.clone()),
+        );
+        let ok_decode: Arc<dyn Worker> = Arc::new(
+            BasicWorker::new(ok_decode_url, WorkerType::Decode)
+                .with_circuit_breaker_config(cb_cfg.clone()),
+        );
+        let router = test_vllm_pd_router().await;
+        for _ in 0..2 {
+            let attempt = router
+                .runtime
+                .pd_router
+                .pd_load
+                .admit_bound(bad_prefill.clone(), ok_decode.clone());
+            let err = router
+                .runtime
+                .process_vllm_two_stage_request(
+                    json!({"model": "test", "prompt": "hi", "max_tokens": 1, "stream": false}),
+                    bad_prefill.clone(),
+                    ok_decode.clone(),
+                    "/v1/completions",
+                    None,
+                    attempt,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.into_response().status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        assert_eq!(
+            bad_prefill.circuit_breaker().state(),
+            crate::core::CircuitState::Open
+        );
+        assert!(!bad_prefill.is_available());
+        assert!(ok_decode.is_available());
+
+        // 2. Decode 500s open Decode's circuit breaker while healthy Prefill stays Closed.
+        let ok_prefill_url = spawn_test_server(
+            axum::Router::new()
+                .fallback(|| async { axum::Json(json!({"kv_transfer_params": {}})) }),
+        )
+        .await;
+        let bad_decode_url = spawn_test_server(
+            axum::Router::new().fallback(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+        )
+        .await;
+        let ok_prefill: Arc<dyn Worker> = Arc::new(
+            BasicWorker::new(
+                ok_prefill_url,
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            )
+            .with_circuit_breaker_config(cb_cfg.clone()),
+        );
+        let bad_decode: Arc<dyn Worker> = Arc::new(
+            BasicWorker::new(bad_decode_url, WorkerType::Decode)
+                .with_circuit_breaker_config(cb_cfg.clone()),
+        );
+        for _ in 0..2 {
+            let attempt = router
+                .runtime
+                .pd_router
+                .pd_load
+                .admit_bound(ok_prefill.clone(), bad_decode.clone());
+            let err = router
+                .runtime
+                .process_vllm_two_stage_request(
+                    json!({"model": "test", "prompt": "hi", "max_tokens": 1, "stream": false}),
+                    ok_prefill.clone(),
+                    bad_decode.clone(),
+                    "/v1/completions",
+                    None,
+                    attempt,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.into_response().status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        assert_eq!(
+            bad_decode.circuit_breaker().state(),
+            crate::core::CircuitState::Open
+        );
+        assert!(!bad_decode.is_available());
+        assert_eq!(
+            ok_prefill.circuit_breaker().state(),
+            crate::core::CircuitState::Closed
+        );
+        assert!(ok_prefill.is_available());
+
+        // 3. Client 400 on Prefill does NOT trip the circuit breaker.
+        let client_err_prefill_url = spawn_test_server(
+            axum::Router::new().fallback(|| async { StatusCode::BAD_REQUEST }),
+        )
+        .await;
+        let client_err_prefill: Arc<dyn Worker> = Arc::new(
+            BasicWorker::new(
+                client_err_prefill_url,
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            )
+            .with_circuit_breaker_config(cb_cfg),
+        );
+        for _ in 0..3 {
+            let attempt = router
+                .runtime
+                .pd_router
+                .pd_load
+                .admit_bound(client_err_prefill.clone(), ok_decode.clone());
+            let err = router
+                .runtime
+                .process_vllm_two_stage_request(
+                    json!({"model": "test", "prompt": "hi", "max_tokens": 1, "stream": false}),
+                    client_err_prefill.clone(),
+                    ok_decode.clone(),
+                    "/v1/completions",
+                    None,
+                    attempt,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(
+            client_err_prefill.circuit_breaker().state(),
+            crate::core::CircuitState::Closed
+        );
+        assert!(client_err_prefill.is_available());
+    }
+
+    #[tokio::test]
+    async fn stage1_prefill_connect_failure_retries_once_on_alternate_healthy_prefill() {
+        let alt_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let alt_hits_srv = alt_hits.clone();
+        let healthy_prefill_url = spawn_test_server(axum::Router::new().fallback(move || {
+            let hits = alt_hits_srv.clone();
+            async move {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                axum::Json(json!({"kv_transfer_params": {}}))
+            }
+        }))
+        .await;
+        let decode_url = spawn_test_server(axum::Router::new().fallback(|| async {
+            axum::Json(json!({
+                "id": "cmpl-retry-ok",
+                "object": "text_completion",
+                "choices": [{"text": "retried"}]
+            }))
+        }))
+        .await;
+
+        let dead_cb = crate::core::CircuitBreakerConfig {
+            failure_threshold: 1,
+            ..Default::default()
+        };
+        let dead_prefill: Arc<dyn Worker> = Arc::new(
+            BasicWorker::new(
+                "http://127.0.0.1:1".to_string(),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            )
+            .with_circuit_breaker_config(dead_cb),
+        );
+        let healthy_prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            healthy_prefill_url,
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ));
+        let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
+
+        let router = test_vllm_pd_router().await;
+        router
+            .runtime
+            .pd_router
+            .worker_registry
+            .register(dead_prefill.clone());
+        router
+            .runtime
+            .pd_router
+            .worker_registry
+            .register(healthy_prefill.clone());
+        router
+            .runtime
+            .pd_router
+            .worker_registry
+            .register(decode.clone());
+
+        let attempt = router
+            .runtime
+            .pd_router
+            .pd_load
+            .admit_bound(dead_prefill.clone(), decode.clone());
+        let response = router
+            .runtime
+            .process_vllm_two_stage_request(
+                json!({"model": "test", "prompt": "hello", "max_tokens": 1, "stream": false}),
+                dead_prefill.clone(),
+                decode.clone(),
+                "/v1/completions",
+                None,
+                attempt,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(alt_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            dead_prefill.circuit_breaker().state(),
+            crate::core::CircuitState::Open
+        );
+        assert!(!dead_prefill.is_available());
+        assert!(healthy_prefill.is_available());
+        assert_eq!(dead_prefill.load(), 0);
+        assert_eq!(healthy_prefill.load(), 0);
+        assert_eq!(decode.load(), 0);
     }
 }

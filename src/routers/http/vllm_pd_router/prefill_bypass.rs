@@ -419,6 +419,7 @@ impl PdRuntime {
         };
         RouterMetrics::record_pd_request(path);
         RouterMetrics::record_pd_request_duration(path, duration);
+        decode.record_outcome(response.status().is_success() || response.status().is_client_error());
         if !response.status().is_success() {
             RouterMetrics::record_pd_decode_error(base);
             RouterMetrics::pd_bypass("failed").increment(1);

@@ -14,7 +14,7 @@ use crate::core::{
     BasicWorker, CircuitBreakerConfig, DPAwareWorker, HealthConfig, Worker, WorkerRegistry,
     WorkerType,
 };
-use crate::policies::pd::{decode_policy_can_defer, select_pair};
+use crate::policies::pd::{decode_policy_can_defer, select_pair_with_session};
 use crate::policies::WorkerTokenInputs;
 use crate::policies::{cache_aware_policy, kv_aware_ops, LoadBalancingPolicy, PolicyRegistry};
 use crate::routers::header_utils;
@@ -278,8 +278,27 @@ impl PdRouterBase {
         context: &PdRequestContext<'_>,
         defer_decode: bool,
     ) -> Option<(ObservedPdSelection, PdAttempt)> {
+        self.select_and_admit_with_session(
+            prefill_workers,
+            decode_workers,
+            context,
+            defer_decode,
+            None,
+        )
+    }
+
+    pub(super) fn select_and_admit_with_session(
+        &self,
+        prefill_workers: &[Arc<dyn Worker>],
+        decode_workers: &[Arc<dyn Worker>],
+        context: &PdRequestContext<'_>,
+        defer_decode: bool,
+        session_key: Option<&str>,
+    ) -> Option<(ObservedPdSelection, PdAttempt)> {
         let prefill_policy = self.policy_registry.get_prefill_policy();
         let decode_policy = self.policy_registry.get_decode_policy();
+        let cell_topology = self.policy_registry.cell_topology();
+        let session_affinity = self.policy_registry.session_affinity();
         let pairs = self
             .kv_state
             .as_ref()
@@ -307,14 +326,16 @@ impl PdRouterBase {
                     },
                     ..context.clone()
                 };
-                let selection = select_pair(
+                let selection = select_pair_with_session(
                     loads,
                     prefill_workers,
                     decode_workers,
                     prefill_policy.as_ref(),
                     decode_policy.as_ref(),
+                    Some(cell_topology.as_ref()),
                     &context,
                     !defer,
+                    Some((session_affinity.as_ref(), session_key)),
                 )?;
                 let prediction = (!context.probe)
                     .then(|| prefill_workers.get(selection.prefill.worker_index))
@@ -332,6 +353,11 @@ impl PdRouterBase {
                     selection.prefill.credited_prefix_tokens,
                     selection.prefill.fallback_reason,
                 );
+            }
+            if !context.probe {
+                if let Some(outcome) = selection.prefill.affinity_outcome {
+                    crate::metrics::RouterMetrics::record_pd_affinity_decision("prefill", outcome);
+                }
             }
             // A deferred decode decision is provisional, so its affinity
             // outcome is recorded by the commit, not here.
@@ -3509,7 +3535,7 @@ mod admission_tests {
     use super::*;
     use crate::core::{BasicWorker, DPAwareWorker};
     use crate::kv_decision::{KvDecisionOutcome, KvDecisionStage};
-    use crate::policies::pd::select_decode;
+    use crate::policies::pd::{select_decode, select_pair};
     use crate::policies::{AffinityKey, KvAwarePolicy, RequestHeaders, RoundRobinPolicy};
 
     #[cfg(all(feature = "cpu", feature = "ready"))]

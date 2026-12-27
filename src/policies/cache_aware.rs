@@ -368,6 +368,27 @@ impl CacheAwarePolicy {
         }
     }
 
+    /// Record an already prepared prompt on `worker` (used when hard session
+    /// affinity bypasses cache-aware selection on a sticky hit).
+    pub(crate) fn record_prepared(&self, prepared: &PreparedCacheSelection, worker: &dyn Worker) {
+        if let Some((keys, _)) = prepared.candidates.get(worker.url()) {
+            for key in keys {
+                prepared.tree.insert(key, worker.url());
+            }
+            return;
+        }
+        let model_key = normalize_model_key(worker.model_id());
+        if let Some(keys) = prepared.model_keys.get(model_key).or_else(|| {
+            (prepared.model_keys.len() == 1)
+                .then(|| prepared.model_keys.values().next())
+                .flatten()
+        }) {
+            for key in keys {
+                prepared.tree.insert(key, worker.url());
+            }
+        }
+    }
+
     fn match_rate_for_keys(
         tree: &Tree,
         worker_url: &str,

@@ -22,6 +22,7 @@ impl PdRuntime {
         request: &Value,
         headers: Option<&HeaderMap>,
         pin_to_provisional: bool,
+        prefill_url: Option<&str>,
     ) -> Result<Arc<dyn Worker>, (StatusCode, String)> {
         let decode_policy = self.policy_registry.get_decode_policy();
         // Rebuild the candidates: a worker removed while Prefill ran still
@@ -98,8 +99,16 @@ impl PdRuntime {
         candidates = self.live_decode_candidates(input.pool);
         pd::retain_commit_candidates(&mut candidates, input.model_id.as_deref(), pin);
         let pricing = (&decode_policy, decode_cache, decode_prices);
-        self.commit_decode(attempt, input, request, &candidates, pricing, |_, _| true)
-            .inspect_err(|_| RouterMetrics::record_pd_decode_commit("empty"))
+        self.commit_decode_for_prefill(
+            attempt,
+            input,
+            request,
+            &candidates,
+            pricing,
+            prefill_url,
+            |_, _| true,
+        )
+        .inspect_err(|_| RouterMetrics::record_pd_decode_commit("empty"))
     }
 
     pub(in crate::routers::http::vllm_pd_router) fn commit_decode(
@@ -115,7 +124,28 @@ impl PdRuntime {
         ),
         allow: impl FnOnce(&crate::routers::http::pd_types::Loads, &PdRequestContext<'_>) -> bool,
     ) -> Result<Arc<dyn Worker>, (StatusCode, String)> {
+        self.commit_decode_for_prefill(attempt, input, request, candidates, pricing, None, allow)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_decode_for_prefill(
+        &self,
+        attempt: &PdAttempt,
+        input: &DecodeCommitInput,
+        request: &Value,
+        candidates: &[Arc<dyn Worker>],
+        pricing: (
+            &Arc<dyn LoadBalancingPolicy>,
+            Option<crate::policies::PreparedCacheSelection>,
+            Option<crate::policies::PdWorkPrices>,
+        ),
+        prefill_url: Option<&str>,
+        allow: impl FnOnce(&crate::routers::http::pd_types::Loads, &PdRequestContext<'_>) -> bool,
+    ) -> Result<Arc<dyn Worker>, (StatusCode, String)> {
         let (decode_policy, decode_cache, decode_prices) = pricing;
+        let prefill_policy = self.policy_registry.get_prefill_policy();
+        let cell_topology = self.policy_registry.cell_topology();
+        let effective_prefill_url = prefill_url.or(input.prefill_url.as_deref());
         let context = PdRequestContext {
             worker_pairs: None,
             prefill_inputs: None,
@@ -145,7 +175,15 @@ impl PdRuntime {
                         .map(|prices| prices.validate(candidates, &mut validated)),
                     ..context
                 };
-                pd::select_decode(loads, candidates, decode_policy.as_ref(), &context)
+                pd::select_decode_for_prefill(
+                    loads,
+                    candidates,
+                    decode_policy.as_ref(),
+                    Some(prefill_policy.as_ref()),
+                    Some(cell_topology.as_ref()),
+                    effective_prefill_url,
+                    &context,
+                )
             })
         };
         let Some(decision) = committed else {

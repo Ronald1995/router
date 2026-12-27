@@ -105,10 +105,6 @@ impl AppContext {
             cell_topology,
         );
         let policy_registry = Arc::new(match router_config.session_affinity {
-            crate::config::SessionAffinityMode::Hard if router_config.mode.is_pd_mode() => {
-                warn!("session affinity is not used by the P/D router yet");
-                policy_registry
-            }
             crate::config::SessionAffinityMode::Hard
                 if matches!(
                     router_config.mode,

@@ -6798,7 +6798,7 @@ fn hard_affinity_follows_policy_and_mode() {
         ..RouterConfig::default()
     };
     let ctx = crate::server::AppContext::new(pd, Client::new(), 10, None, vec![]).unwrap();
-    assert!(!ctx.policy_registry.session_affinity().is_enabled());
+    assert!(ctx.policy_registry.session_affinity().is_enabled());
 }
 
 #[tokio::test]

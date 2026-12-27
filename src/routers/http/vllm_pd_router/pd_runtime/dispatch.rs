@@ -2,6 +2,18 @@
 use super::*;
 use std::future::Future;
 
+/// Classify a dispatch error into a circuit-breaker outcome for the worker
+/// that produced it: 4xx is a client error (healthy worker), 5xx/transport/
+/// protocol failures count against the breaker, and local router errors do not.
+fn worker_outcome_for_dispatch_error(error: &PdDispatchError) -> Option<bool> {
+    match error {
+        PdDispatchError::Http { response, .. } => Some(response.status().is_client_error()),
+        PdDispatchError::Classified(PdRequestError::ProgramQueueTimeout)
+        | PdDispatchError::Classified(PdRequestError::Internal(_)) => None,
+        PdDispatchError::Classified(_) => Some(false),
+    }
+}
+
 async fn prepare_before_dispatch<T>(
     program: Option<&ProgramPrefill>,
     prepare: impl Future<Output = T>,
@@ -82,17 +94,19 @@ impl PdRuntime {
         match result {
             Ok(response) => Ok(response),
             Err(error) => {
-                // Sequential routing may commit to a different Decode after P.
+                // Stage-1 connect retry may switch Prefill, and sequential
+                // routing may commit to a different Decode after P.
+                let prefill_base = attempt.prefill_endpoint().http_url;
                 let decode_base = attempt
                     .decode_endpoint()
                     .map(|endpoint| endpoint.http_url)
                     .unwrap_or_else(|| decode_worker.base_url().to_owned());
                 attempt.release();
-                metrics.record_failure(&error, prefill_worker.base_url(), &decode_base);
+                metrics.record_failure(&error, &prefill_base, &decode_base);
                 // Keep worker identity in local logs, separate from the public error
                 // envelope and the OpenTelemetry targets.
                 debug!(
-                    prefill_worker = prefill_worker.base_url(),
+                    prefill_worker = prefill_base.as_str(),
                     decode_worker = decode_base.as_str(),
                     details = ?error,
                     "P/D dispatch failed"
@@ -101,8 +115,7 @@ impl PdRuntime {
                 // A draining Mooncake peer owns its profile separately.
                 let (resolved, _, _) = tokio::join!(
                     error.resolve(),
-                    self.profiler
-                        .stop(prefill_worker.base_url(), profiling.prefill),
+                    self.profiler.stop(&prefill_base, profiling.prefill),
                     self.profiler.stop(&decode_base, profiling.decode),
                 );
                 Err(resolved)
@@ -114,7 +127,7 @@ impl PdRuntime {
     pub(super) async fn dispatch_http_pair(
         &self,
         original_request: Value,
-        prefill_worker: Arc<dyn Worker>,
+        mut prefill_worker: Arc<dyn Worker>,
         mut decode_worker: Arc<dyn Worker>,
         path: &str,
         headers: Option<&HeaderMap>,
@@ -177,7 +190,7 @@ impl PdRuntime {
             (original_request, None)
         };
 
-        let effective_peer_hint = self
+        let mut effective_peer_hint = self
             .enable_peer_l1_hint
             .then_some(peer_hint)
             .flatten()
@@ -225,9 +238,9 @@ impl PdRuntime {
             path
         );
 
-        let prefill_zmq_addr = self.get_zmq_address(prefill_worker.as_ref(), ServiceType::Prefill);
+        let mut prefill_zmq_addr = self.get_zmq_address(prefill_worker.as_ref(), ServiceType::Prefill);
         let decode_zmq_addr = self.get_zmq_address(decode_worker.as_ref(), ServiceType::Decode);
-        let request_id = Self::generate_vllm_request_id(&prefill_zmq_addr, &decode_zmq_addr);
+        let mut request_id = Self::generate_vllm_request_id(&prefill_zmq_addr, &decode_zmq_addr);
 
         debug!("Generated vLLM request ID: {}", request_id);
         debug!("🔍 vLLM Proxy Comparison:");
@@ -264,9 +277,9 @@ impl PdRuntime {
 
         // Use endpoint_url() to get the base URL without @rank suffix,
         // avoiding IPv6+DP URL corruption (same fix as Router and PdRouterBase)
-        let prefill_base_url = prefill_worker.base_url().to_string();
-        let prefill_dp_rank = prefill_worker.dp_rank();
-        let prefill_url = prefill_worker.endpoint_url(path);
+        let mut prefill_base_url = prefill_worker.base_url().to_string();
+        let mut prefill_dp_rank = prefill_worker.dp_rank();
+        let mut prefill_url = prefill_worker.endpoint_url(path);
 
         debug!(
             "🚀 vLLM Stage 1 - Prefill: {} with request_id: {}",
@@ -322,7 +335,7 @@ impl PdRuntime {
             })
         })
         .await;
-        let prefill_response = match prepared {
+        let mut prefill_response = match prepared {
             Ok(prepared) => prepared.send().instrument(dispatch).await,
             Err(error) => {
                 self.profiler
@@ -330,7 +343,88 @@ impl PdRuntime {
                 return Err(error.into());
             }
         };
-        let prefill_bytes = self
+        // Safe Stage-1 Prefill connect retry: before any bytes are sent to the
+        // client, if the first Prefill refuses/fails to connect, trip its
+        // breaker accounting and retry once on an alternate healthy Prefill.
+        let connect_err = (program_prefill.is_none() && ec_transfers.is_none())
+            .then(|| {
+                prefill_response
+                    .as_ref()
+                    .err()
+                    .filter(|err| err.is_connect())
+                    .map(ToString::to_string)
+            })
+            .flatten();
+        if let Some(err_msg) = connect_err {
+            let model_id = original_request.get("model").and_then(Value::as_str);
+            if let Some(alt_prefill) =
+                self.pick_alternate_prefill(prefill_worker.as_ref(), model_id)
+            {
+                if attempt.switch_prefill_worker(alt_prefill.clone()) {
+                    warn!(
+                        failed_prefill = prefill_worker.url(),
+                        retry_prefill = alt_prefill.url(),
+                        error = %err_msg,
+                        "Stage-1 Prefill connect failed; retrying once on alternate worker"
+                    );
+                    prefill_worker.record_outcome(false);
+                    self.profiler
+                        .stop_detached(&prefill_base_url, profiling.prefill.take());
+                    RouterMetrics::record_retry(path);
+
+                    prefill_worker = alt_prefill;
+                    prefill_base_url = prefill_worker.base_url().to_string();
+                    prefill_dp_rank = prefill_worker.dp_rank();
+                    prefill_url = prefill_worker.endpoint_url(path);
+                    prefill_zmq_addr =
+                        self.get_zmq_address(prefill_worker.as_ref(), ServiceType::Prefill);
+                    request_id =
+                        Self::generate_vllm_request_id(&prefill_zmq_addr, &decode_zmq_addr);
+                    effective_peer_hint = self
+                        .enable_peer_l1_hint
+                        .then_some(peer_hint)
+                        .flatten()
+                        .filter(|hint| !hint.is_empty() && *hint != prefill_worker.url());
+
+                    profiling.prefill = self.profiler.start(&prefill_base_url).await;
+                    let retry_dispatch = attempt.dispatch_span(KvDecisionStage::Prefill);
+                    let builder = self
+                        .pd_router
+                        .client
+                        .post(&prefill_url)
+                        .header("Content-Type", "application/json")
+                        .header(
+                            "Authorization",
+                            format!(
+                                "Bearer {}",
+                                std::env::var("OPENAI_API_KEY").unwrap_or_default()
+                            ),
+                        )
+                        .header("X-Request-Id", &request_id);
+                    let builder = dp_utils::add_dp_rank_header(builder, prefill_dp_rank);
+                    let builder = if let Some(hint) = effective_peer_hint {
+                        builder.header(PEER_L1_HINT_HEADER, hint)
+                    } else {
+                        builder
+                    };
+                    let retry_prepared = retry_dispatch.in_scope(|| {
+                        otel_http::prepare_client_request(
+                            builder.json(&prefill_request),
+                            headers,
+                            ClientRequestOptions {
+                                method: "POST",
+                                url: &prefill_url,
+                                route: Some(path),
+                                request_phase: Some("prefill"),
+                            },
+                        )
+                        .with_error_description(pd_error_description)
+                    });
+                    prefill_response = retry_prepared.send().instrument(retry_dispatch).await;
+                }
+            }
+        }
+        let prefill_bytes = match self
             .finish_prefill_response(
                 prefill_response,
                 &prefill_base_url,
@@ -338,10 +432,25 @@ impl PdRuntime {
                 &mut profiling.prefill,
                 program_prefill.map(|program| program.permit),
             )
-            .await?;
-        let prefill_response_json: Value = serde_json::from_slice(&prefill_bytes)
-            .map_err(|_| PdRequestError::protocol(PdPhase::Prefill))?;
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                if let Some(success) = worker_outcome_for_dispatch_error(&error) {
+                    prefill_worker.record_outcome(success);
+                }
+                return Err(error);
+            }
+        };
+        let prefill_response_json: Value = match serde_json::from_slice(&prefill_bytes) {
+            Ok(json) => json,
+            Err(_) => {
+                prefill_worker.record_outcome(false);
+                return Err(PdRequestError::protocol(PdPhase::Prefill).into());
+            }
+        };
         if self.missing_mooncake_v2_handoff(&prefill_response_json) {
+            prefill_worker.record_outcome(false);
             // Keep the existing backend-error observation and skip Decode.
             request_metrics.record();
             RouterMetrics::record_pd_prefill_error(&prefill_base_url);
@@ -355,8 +464,10 @@ impl PdRuntime {
                 .get("kv_transfer_params")
                 .is_some_and(Value::is_object)
         {
+            prefill_worker.record_outcome(false);
             return Err(PdRequestError::protocol(PdPhase::Prefill).into());
         }
+        prefill_worker.record_outcome(true);
 
         // The Prefill response is the first point where a deferred decode
         // target can be chosen against live state without delaying dispatch:
@@ -370,7 +481,14 @@ impl PdRuntime {
             // output; without EPD the two are the same value.
             let request = commit_scoring_body(client_request.as_ref(), &original_request);
             match self
-                .select_and_commit_decode(&attempt, commit, request, headers, pinned)
+                .select_and_commit_decode(
+                    &attempt,
+                    commit,
+                    request,
+                    headers,
+                    pinned,
+                    Some(prefill_worker.url()),
+                )
                 .await
             {
                 Ok(worker) => decode_worker = worker,
@@ -452,27 +570,42 @@ impl PdRuntime {
         {
             Ok(resp) => resp,
             Err(e) => {
+                decode_worker.record_outcome(false);
                 attempt.finish_decode();
                 RouterMetrics::record_pd_prefill_request(&prefill_base_url);
                 return Err(PdRequestError::from_reqwest(PdPhase::Decode, e).into());
             }
         };
 
-        self.handle_decode_response(
-            decode_response,
-            Some(&prefill_response_json),
-            DecodeResponseContext {
-                path,
-                prefill_http: &prefill_base_url,
-                decode_http: &decode_base_url,
-                decode_base_url: &decode_base_url,
-                profiling: &mut profiling.decode,
-                request: &original_request,
-            },
-            &attempt,
-            request_metrics,
-        )
-        .await
+        let decode_result = self
+            .handle_decode_response(
+                decode_response,
+                Some(&prefill_response_json),
+                DecodeResponseContext {
+                    path,
+                    prefill_http: &prefill_base_url,
+                    decode_http: &decode_base_url,
+                    decode_base_url: &decode_base_url,
+                    profiling: &mut profiling.decode,
+                    request: &original_request,
+                },
+                &attempt,
+                request_metrics,
+            )
+            .await;
+        match &decode_result {
+            Ok(response) => {
+                decode_worker.record_outcome(
+                    response.status().is_success() || response.status().is_client_error(),
+                );
+            }
+            Err(error) => {
+                if let Some(success) = worker_outcome_for_dispatch_error(error) {
+                    decode_worker.record_outcome(success);
+                }
+            }
+        }
+        decode_result
     }
 
     /// Static Mooncake can fail either leg first. Transfer the unfinished
@@ -690,7 +823,32 @@ impl PdRuntime {
             // load release, profiling cleanup, and deferred body capture.
             RouterMetrics::record_pd_prefill_request(&prefill_base_url);
         }
-        let (prefill_response_json, decode_response) = result?;
+        let (prefill_response_json, decode_response) = match result {
+            Ok(pair) => pair,
+            Err(error) => {
+                if let Some(success) = worker_outcome_for_dispatch_error(&error) {
+                    match &error {
+                        PdDispatchError::Http {
+                            phase: PdPhase::Prefill,
+                            ..
+                        } => prefill_worker.record_outcome(success),
+                        PdDispatchError::Http {
+                            phase: PdPhase::Decode,
+                            ..
+                        } => decode_worker.record_outcome(success),
+                        PdDispatchError::Classified(classified) => match classified.phase() {
+                            Some(PdPhase::Prefill) => prefill_worker.record_outcome(success),
+                            Some(PdPhase::Decode) => decode_worker.record_outcome(success),
+                            None => {}
+                        },
+                    }
+                }
+                return Err(error);
+            }
+        };
+        if prefill_response_json.is_some() || self.kv_connector != KvConnector::Mooncake {
+            prefill_worker.record_outcome(true);
+        }
         if let Some(json) = prefill_response_json.as_ref() {
             self.maybe_cache_nixl_push_identity(&prefill_base_url, prefill_dp_rank, json);
         }
@@ -709,20 +867,34 @@ impl PdRuntime {
             )
         };
 
-        self.handle_decode_response(
-            decode_response,
-            prefill_response_json.as_ref(),
-            DecodeResponseContext {
-                path,
-                prefill_http,
-                decode_http,
-                decode_base_url: &decode_base_url,
-                profiling: &mut profiling.decode,
-                request: &decode_request,
-            },
-            &attempt,
-            request_metrics,
-        )
-        .await
+        let decode_result = self
+            .handle_decode_response(
+                decode_response,
+                prefill_response_json.as_ref(),
+                DecodeResponseContext {
+                    path,
+                    prefill_http,
+                    decode_http,
+                    decode_base_url: &decode_base_url,
+                    profiling: &mut profiling.decode,
+                    request: &decode_request,
+                },
+                &attempt,
+                request_metrics,
+            )
+            .await;
+        match &decode_result {
+            Ok(response) => {
+                decode_worker.record_outcome(
+                    response.status().is_success() || response.status().is_client_error(),
+                );
+            }
+            Err(error) => {
+                if let Some(success) = worker_outcome_for_dispatch_error(error) {
+                    decode_worker.record_outcome(success);
+                }
+            }
+        }
+        decode_result
     }
 }

@@ -58,6 +58,7 @@ impl PdRuntime {
                 path,
                 Some(router_prompts.clone()),
             )
+            .with_prefill_url(prefill_worker.url())
         });
         let request = (&request_json, path, headers);
         let workers = (&prefill_worker, &decode_worker);
@@ -173,6 +174,7 @@ impl PdRuntime {
         let prefill_kv = match prefill_result {
             Ok(kv) => kv,
             Err(response) => {
+                prefill_worker.record_outcome(response.status().is_client_error());
                 attempt.release();
                 RouterMetrics::record_pd_prefill_error(&prefill_base_url);
                 RouterMetrics::record_pd_request(path);
@@ -186,9 +188,11 @@ impl PdRuntime {
             None => json!({}),
         };
         if self.missing_mooncake_v2_handoff(&prefill_response_json) {
+            prefill_worker.record_outcome(false);
             attempt.release();
             return Self::invalid_grpc_mooncake_v2_handoff(&prefill_base_url, path, start_time);
         }
+        prefill_worker.record_outcome(true);
 
         // Prefill is done, so the decode pool can be read live. The committed
         // worker replaces the admission-time pick for dispatch and metrics;
@@ -201,7 +205,14 @@ impl PdRuntime {
                     Some(&prefill_response_json),
                 );
                 match self
-                    .select_and_commit_decode(attempt, input, request, headers, pinned)
+                    .select_and_commit_decode(
+                        attempt,
+                        input,
+                        request,
+                        headers,
+                        pinned,
+                        Some(prefill_worker.url()),
+                    )
                     .await
                 {
                     Ok(worker) => worker,
@@ -244,6 +255,8 @@ impl PdRuntime {
         RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
         RouterMetrics::record_pd_prefill_request(&prefill_base_url);
         RouterMetrics::record_pd_decode_request(&decode_base_url);
+        decode_worker
+            .record_outcome(response.status().is_success() || response.status().is_client_error());
         if response.status().is_success() {
             record_grpc_decode_stream_failure(decode_outcome, &decode_base_url);
         } else {
@@ -329,8 +342,10 @@ impl PdRuntime {
                 attempt.release();
             }
             if prefill_failed {
+                prefill_worker.record_outcome(response.status().is_client_error());
                 RouterMetrics::record_pd_prefill_error(&prefill_base_url);
             } else {
+                decode_worker.record_outcome(response.status().is_client_error());
                 RouterMetrics::record_pd_decode_error(&decode_base_url);
             }
             RouterMetrics::record_pd_request(path);
@@ -378,6 +393,8 @@ impl PdRuntime {
         };
         // Prefill is finished. Normal response ownership now covers Decode.
         cleanup.pending = None;
+        prefill_worker.record_outcome(true);
+        decode_worker.record_outcome(true);
         if let Some(kv) = prefill_kv {
             self.maybe_cache_nixl_push_identity(
                 &prefill_base_url,
