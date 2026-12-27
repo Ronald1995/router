@@ -4118,8 +4118,10 @@ async fn cache_aware_keeps_prefix_placement_when_a_slow_render_fits_the_budget()
     workers[1].decrement_load();
     // Make worker 1 the least loaded worker for the repeated prompt.
     workers[0].increment_load();
-    // With a budget shorter than the slow render, worker 0 has no tokens,
-    // so its cached prefix cannot be compared and load decides.
+    // Even with a budget shorter than worker 0's slow render, single-render /
+    // partial preparation renders on fast worker 1 and shares the homogeneous
+    // token IDs, preserving worker 0's cached prefix placement instead of
+    // degrading to missing_tokens.
     router.prefix_preparation_timeout = Duration::from_millis(100);
     assert_eq!(
         selected_http_worker(
@@ -4128,9 +4130,9 @@ async fn cache_aware_keeps_prefix_placement_when_a_slow_render_fits_the_budget()
                 .await
         )
         .await,
-        1
+        0
     );
-    // A budget that covers the slow render restores the prefix placement.
+    // A larger budget preserves the exact same prefix placement.
     router.prefix_preparation_timeout = Duration::from_secs(2);
     assert_eq!(
         selected_http_worker(

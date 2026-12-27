@@ -1443,6 +1443,8 @@ mod tests {
             workers[1].base_url().to_owned(),
             Arc::from(vec![ids.to_vec()]),
         );
+        // Partial candidate preparation reuses the available prepared token slice
+        // across homogeneous peers rather than dropping the entire request to missing_tokens.
         assert_eq!(
             policy.select_worker_with_inputs(
                 &workers,
@@ -1452,9 +1454,9 @@ mod tests {
                 None,
                 "regular"
             ),
-            Some(0)
+            Some(1)
         );
-        // Restoring the missing worker restores a real prefix comparison.
+        // Restoring the missing worker keeps the exact same prefix placement.
         inputs.insert(
             workers[0].base_url().to_owned(),
             Arc::from(vec![ids.to_vec()]),
