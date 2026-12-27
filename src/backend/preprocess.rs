@@ -691,6 +691,7 @@ pub(crate) async fn prepare_http_token_inputs_for_workers(
     outputs
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_http_token_inputs(
     client: &Client,
