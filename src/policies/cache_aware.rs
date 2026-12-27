@@ -791,7 +791,7 @@ impl CacheAwarePolicy {
         };
 
         let index = healthy[position];
-        for key in &matches[position].0 {
+        for key in matches[position].0 {
             prepared.tree.insert(key, workers[index].url());
         }
         if !probe {

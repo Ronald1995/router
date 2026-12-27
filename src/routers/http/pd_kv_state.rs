@@ -483,7 +483,7 @@ impl PdKvState {
     ) -> HashMap<String, Result<crate::backend::preprocess::HttpTokenInput, &'static str>> {
         match router_prompts {
             Some(prompts) => {
-                let bases = workers
+                let bases: Vec<String> = workers
                     .iter()
                     .map(|worker| worker.base_url().to_owned())
                     .collect();
