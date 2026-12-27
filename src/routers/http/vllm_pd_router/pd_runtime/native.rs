@@ -97,22 +97,62 @@ impl PdRuntime {
                 )
             }
             None => {
-                let (prefill_inputs, decode_inputs) = tokio::join!(
-                    self.pd_router.prepare_prefill_inputs(
+                // Single-render per homogeneous signature across P and D: render
+                // Prefill first (1 POST per model signature), then share the
+                // resulting `Arc<[Vec<u32>]>` with homogeneous Decode workers so
+                // 64P+64D renders once instead of 128 times.
+                let prefill_inputs = self
+                    .pd_router
+                    .prepare_prefill_inputs(
                         prefill_workers,
                         request,
                         path,
                         headers,
                         router_prompts,
-                    ),
-                    self.pd_router.prepare_decode_inputs(
-                        decode_workers,
-                        request,
-                        path,
-                        headers,
-                        router_prompts,
-                    ),
-                );
+                    )
+                    .await;
+                let decode_inputs = if decode_policy.needs_cache_routing_key() {
+                    let mut by_model: HashMap<&str, Arc<[Vec<u32>]>> = HashMap::new();
+                    if let Some(prefill_map) = prefill_inputs.as_ref() {
+                        for worker in prefill_workers {
+                            if let Some(prompts) = prefill_map
+                                .get(worker.base_url())
+                                .and_then(|input| input.prompts.as_ref())
+                            {
+                                let key = crate::policies::normalize_model_key(worker.model_id());
+                                by_model.entry(key).or_insert_with(|| prompts.clone());
+                            }
+                        }
+                    }
+                    let mut shared = WorkerTokenInputs::new();
+                    let mut missing_decode = Vec::new();
+                    for worker in decode_workers {
+                        let key = crate::policies::normalize_model_key(worker.model_id());
+                        if let Some(prompts) = by_model.get(key) {
+                            shared.insert(worker.base_url().to_owned(), prompts.clone());
+                        } else {
+                            missing_decode.push(worker.clone());
+                        }
+                    }
+                    if !missing_decode.is_empty() {
+                        if let Some(extra) = self
+                            .pd_router
+                            .prepare_decode_inputs(
+                                &missing_decode,
+                                request,
+                                path,
+                                headers,
+                                router_prompts,
+                            )
+                            .await
+                        {
+                            shared.merge(extra);
+                        }
+                    }
+                    Some(shared)
+                } else {
+                    None
+                };
                 (prefill_inputs, decode_inputs, (None, None))
             }
         };

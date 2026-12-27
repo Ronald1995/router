@@ -6,7 +6,9 @@ use super::pd_types::{
     Loads, ObservedPdSelection, PDRouterError, PdAttempt, PdLoadManager, PdPrefillInput,
     PdRequestContext,
 };
-use crate::backend::preprocess::{prepare_http_token_inputs, router_token_inputs, HttpTokenInput};
+use crate::backend::preprocess::{
+    prepare_http_token_inputs_for_workers, router_token_inputs, HttpTokenInput,
+};
 use crate::core::worker::{fetch_worker_load, flush_worker_cache};
 use crate::core::{
     BasicWorker, CircuitBreakerConfig, DPAwareWorker, HealthConfig, Worker, WorkerRegistry,
@@ -214,22 +216,25 @@ impl PdRouterBase {
         headers: Option<&HeaderMap>,
         router_prompts: Option<&Arc<[Vec<u32>]>>,
     ) -> HashMap<String, Result<HttpTokenInput, &'static str>> {
-        let bases = workers
-            .iter()
-            .map(|worker| worker.base_url().to_owned())
-            .collect::<Vec<_>>();
         match router_prompts {
-            Some(prompts) => router_token_inputs(bases, request, prompts),
+            Some(prompts) => {
+                let bases = workers
+                    .iter()
+                    .map(|worker| worker.base_url().to_owned())
+                    .collect::<Vec<_>>();
+                router_token_inputs(bases, request, prompts)
+            }
             None => {
-                prepare_http_token_inputs(
+                prepare_http_token_inputs_for_workers(
                     &self.client,
-                    bases,
+                    workers,
                     request,
                     route,
                     headers,
                     self.api_key.as_deref(),
                     self.prefix_preparation_timeout,
                     false,
+                    true,
                 )
                 .await
             }

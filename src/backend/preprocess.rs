@@ -74,14 +74,17 @@ pub(crate) const ADAPTER_FIELDS: [&str; 3] =
     [NAMED_LORA_FIELD, "lora_path", "prompt_adapter_request"];
 
 /// Whether this route's cache index can model the part's tokens. Text always
-/// can; on `/v1/messages` tool, thinking and tool_result blocks render to
-/// text too, unless a tool_result nests an image or document.
+/// can; agentic blocks (`thinking`, `redacted_thinking`, `reasoning`,
+/// `tool_use`, `tool_result`) render to text on both `/v1/messages` and
+/// `/v1/chat/completions` via vLLM's `/render` endpoint, unless a `tool_result`
+/// nests a binary multimodal block (image/audio/video/document).
 fn cache_indexable_part(part: &serde_json::Value, route: &str) -> bool {
+    let agentic_route = matches!(route, "/v1/messages" | "/v1/chat/completions");
     match part.get("type").and_then(serde_json::Value::as_str) {
-        Some("text") => true,
-        Some("tool_use" | "thinking" | "redacted_thinking") => route == "/v1/messages",
+        Some("text" | "input_text" | "output_text") => true,
+        Some("tool_use" | "thinking" | "redacted_thinking" | "reasoning") => agentic_route,
         Some("tool_result") => {
-            route == "/v1/messages"
+            agentic_route
                 && part
                     .get("content")
                     .and_then(serde_json::Value::as_array)
@@ -412,6 +415,283 @@ pub(crate) fn router_token_inputs(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn render_one_http_worker(
+    client: &Client,
+    url: &str,
+    path: &'static str,
+    image: bool,
+    render_body: &serde_json::Value,
+    body: &serde_json::Value,
+    route: &str,
+    expected_prompts: usize,
+    headers: Option<&HeaderMap>,
+    api_key: Option<&str>,
+    tokenize_fallback: &std::sync::OnceLock<Option<Vec<serde_json::Value>>>,
+    deadline: tokio::time::Instant,
+) -> Result<HttpTokenInput, &'static str> {
+    if tokio::time::Instant::now() >= deadline {
+        return Err("preparation_timeout");
+    }
+    let result = async {
+        let (prompts, source, image) = match http_input_json(
+            client,
+            url,
+            path,
+            render_body,
+            headers,
+            api_key,
+            deadline,
+        )
+        .await
+        {
+            Ok(rendered) if image => {
+                let (tokens, image) = http_rendered_image(&rendered)?;
+                (Arc::from(vec![tokens]), "render", Some(image))
+            }
+            Ok(rendered) => (http_rendered_tokens(&rendered)?, "render", None),
+            Err("render_unavailable") if !image => {
+                let requests = tokenize_fallback
+                    .get_or_init(|| http_tokenize_fallback(body, route))
+                    .as_ref()
+                    .ok_or("render_unavailable")?;
+                let prompts =
+                    http_tokenize_prompts(client, url, requests, headers, api_key, deadline)
+                        .await?;
+                (Arc::from(prompts), "tokenize", None)
+            }
+            Err(reason) => return Err(reason),
+        };
+        if prompts.len() != expected_prompts {
+            return Err("invalid_preparation_response");
+        }
+        Ok(HttpTokenInput {
+            prompts,
+            source,
+            image,
+        })
+    }
+    .await;
+    settle_at_deadline(result, deadline)
+}
+
+fn expected_prompt_count(body: &serde_json::Value, route: &str) -> usize {
+    if route == "/v1/completions" {
+        body.get("prompt")
+            .and_then(serde_json::Value::as_array)
+            .filter(|items| {
+                items
+                    .first()
+                    .is_some_and(|item| item.is_string() || item.is_array())
+            })
+            .map_or(1, Vec::len)
+    } else {
+        1
+    }
+}
+
+/// Prepare HTTP token inputs using **single-render per homogeneous signature**.
+///
+/// Workers sharing the same render signature (normalized `model_id`) are
+/// grouped together; only the least-loaded healthy worker in each group calls
+/// `/render` (with 1 automatic fallback retry to the 2nd least-loaded healthy
+/// worker in the same group on failure or timeout), and the resulting
+/// `Arc<[Vec<u32>]>` is shared across every worker in that signature group.
+///
+/// When `group_unlabeled` is `false`, workers with empty/`"unknown"` `model_id`
+/// keep distinct per-URL signatures (preserving heterogeneous unlabeled
+/// Regular-mode pools); in P/D and large pools (`group_unlabeled == true`),
+/// unlabeled workers share one homogeneous signature.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare_http_token_inputs_for_workers(
+    client: &Client,
+    workers: &[Arc<dyn Worker>],
+    body: &serde_json::Value,
+    route: &str,
+    headers: Option<&HeaderMap>,
+    api_key: Option<&str>,
+    budget: Duration,
+    render_images: bool,
+    group_unlabeled: bool,
+) -> std::collections::HashMap<String, Result<HttpTokenInput, &'static str>> {
+    use futures_util::{stream, StreamExt};
+    use std::collections::{BTreeMap, HashMap};
+
+    if workers.is_empty() {
+        return HashMap::new();
+    }
+
+    // Deduplicate DP ranks sharing one base URL, preserving best health,
+    // lowest load, and model signature for each base origin.
+    struct BaseCandidate {
+        base_url: String,
+        signature: String,
+        available: bool,
+        load: usize,
+    }
+    let mut by_base: BTreeMap<String, BaseCandidate> = BTreeMap::new();
+    for worker in workers {
+        let base_url = worker.base_url().to_owned();
+        let raw_model = worker.model_id();
+        let signature = if !raw_model.is_empty() && raw_model != "unknown" {
+            format!("model:{raw_model}")
+        } else if group_unlabeled {
+            "model:default".to_owned()
+        } else {
+            format!("url:{base_url}")
+        };
+        let available = worker.is_available();
+        let load = worker.load();
+        by_base
+            .entry(base_url.clone())
+            .and_modify(|entry| {
+                entry.available |= available;
+                entry.load = entry.load.min(load);
+                if entry.signature.starts_with("url:") && signature.starts_with("model:") {
+                    entry.signature = signature.clone();
+                }
+            })
+            .or_insert(BaseCandidate {
+                base_url,
+                signature,
+                available,
+                load,
+            });
+    }
+
+    let input = match http_kv_input(body, route, render_images) {
+        Ok(input) => input,
+        Err(reason) => {
+            return by_base
+                .into_keys()
+                .map(|url| (url, Err(reason)))
+                .collect();
+        }
+    };
+    if let HttpKvInput::Direct(prompts) = input {
+        return by_base
+            .into_keys()
+            .map(|url| {
+                (
+                    url,
+                    Ok(HttpTokenInput {
+                        prompts: prompts.clone(),
+                        image: None,
+                        source: "token_ids",
+                    }),
+                )
+            })
+            .collect();
+    }
+    let HttpKvInput::Render { path, image } = input else {
+        unreachable!()
+    };
+
+    let mut groups: BTreeMap<String, Vec<BaseCandidate>> = BTreeMap::new();
+    for candidate in by_base.into_values() {
+        groups
+            .entry(candidate.signature.clone())
+            .or_default()
+            .push(candidate);
+    }
+
+    let image_body = image.then(|| {
+        let mut payload = body.clone();
+        payload["mm_payload"] = "none".into();
+        payload
+    });
+    let render_body = image_body.as_ref().unwrap_or(body);
+    let expected_prompts = expected_prompt_count(body, route);
+    let tokenize_fallback = std::sync::OnceLock::new();
+    let deadline = tokio::time::Instant::now() + budget;
+
+    let mut outputs: HashMap<String, Result<HttpTokenInput, &'static str>> = groups
+        .values()
+        .flatten()
+        .map(|candidate| (candidate.base_url.clone(), Err("preparation_timeout")))
+        .collect();
+
+    let group_results = stream::iter(groups.into_values())
+        .map(|mut members| {
+            let tokenize_fallback = &tokenize_fallback;
+            async move {
+                // Pick the least-loaded healthy worker first, then the next
+                // least-loaded healthy worker as automatic 1-shot fallback.
+                members.sort_by(|a, b| {
+                    (!a.available)
+                        .cmp(&!b.available)
+                        .then_with(|| a.load.cmp(&b.load))
+                        .then_with(|| a.base_url.cmp(&b.base_url))
+                });
+                let urls: Vec<String> = members.iter().map(|m| m.base_url.clone()).collect();
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return (urls, Err("preparation_timeout"));
+                }
+                let has_backup = members.len() >= 2 && members[1].available;
+                let primary_deadline = if has_backup {
+                    let remaining = deadline.saturating_duration_since(now);
+                    let primary_budget = remaining
+                        .mul_f64(2.0 / 3.0)
+                        .max(Duration::from_millis(1))
+                        .min(remaining);
+                    now + primary_budget
+                } else {
+                    deadline
+                };
+                let mut result = render_one_http_worker(
+                    client,
+                    &members[0].base_url,
+                    path,
+                    image,
+                    render_body,
+                    body,
+                    route,
+                    expected_prompts,
+                    headers,
+                    api_key,
+                    tokenize_fallback,
+                    primary_deadline,
+                )
+                .await;
+                if result.is_err() && has_backup && tokio::time::Instant::now() < deadline {
+                    debug!(
+                        primary = %members[0].base_url,
+                        fallback = %members[1].base_url,
+                        reason = result.as_ref().err().copied().unwrap_or("unknown"),
+                        "Single-render primary failed; retrying on alternate worker in group"
+                    );
+                    result = render_one_http_worker(
+                        client,
+                        &members[1].base_url,
+                        path,
+                        image,
+                        render_body,
+                        body,
+                        route,
+                        expected_prompts,
+                        headers,
+                        api_key,
+                        tokenize_fallback,
+                        deadline,
+                    )
+                    .await;
+                }
+                (urls, result)
+            }
+        })
+        .buffer_unordered(8);
+    futures_util::pin_mut!(group_results);
+    while let Ok(Some((urls, result))) =
+        tokio::time::timeout_at(deadline, group_results.next()).await
+    {
+        for url in urls {
+            outputs.insert(url, result.clone());
+        }
+    }
+    outputs
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_http_token_inputs(
     client: &Client,
     mut urls: Vec<String>,
@@ -453,18 +733,7 @@ pub(crate) async fn prepare_http_token_inputs(
         payload
     });
     let render_body = image_body.as_ref().unwrap_or(body);
-    let expected_prompts = if route == "/v1/completions" {
-        body.get("prompt")
-            .and_then(serde_json::Value::as_array)
-            .filter(|items| {
-                items
-                    .first()
-                    .is_some_and(|item| item.is_string() || item.is_array())
-            })
-            .map_or(1, Vec::len)
-    } else {
-        1
-    };
+    let expected_prompts = expected_prompt_count(body, route);
     let tokenize_fallback = std::sync::OnceLock::new();
     // Probes run at most eight at a time under one shared deadline; a worker
     // whose probe starts after it, or never starts, is reported as a timeout.
@@ -477,52 +746,22 @@ pub(crate) async fn prepare_http_token_inputs(
         .map(|url| {
             let tokenize_fallback = &tokenize_fallback;
             async move {
-                // `buffer_unordered` builds queued futures before polling them,
-                // so check the deadline when the probe actually starts.
-                if tokio::time::Instant::now() >= deadline {
-                    return (url, Err("preparation_timeout"));
-                }
-                let result = async {
-                    let (prompts, source, image) = match http_input_json(
-                        client,
-                        &url,
-                        path,
-                        render_body,
-                        headers,
-                        api_key,
-                        deadline,
-                    )
-                    .await
-                    {
-                        Ok(rendered) if image => {
-                            let (tokens, image) = http_rendered_image(&rendered)?;
-                            (Arc::from(vec![tokens]), "render", Some(image))
-                        }
-                        Ok(rendered) => (http_rendered_tokens(&rendered)?, "render", None),
-                        Err("render_unavailable") if !image => {
-                            let requests = tokenize_fallback
-                                .get_or_init(|| http_tokenize_fallback(body, route))
-                                .as_ref()
-                                .ok_or("render_unavailable")?;
-                            let prompts = http_tokenize_prompts(
-                                client, &url, requests, headers, api_key, deadline,
-                            )
-                            .await?;
-                            (Arc::from(prompts), "tokenize", None)
-                        }
-                        Err(reason) => return Err(reason),
-                    };
-                    if prompts.len() != expected_prompts {
-                        return Err("invalid_preparation_response");
-                    }
-                    Ok(HttpTokenInput {
-                        prompts,
-                        source,
-                        image,
-                    })
-                }
+                let result = render_one_http_worker(
+                    client,
+                    &url,
+                    path,
+                    image,
+                    render_body,
+                    body,
+                    route,
+                    expected_prompts,
+                    headers,
+                    api_key,
+                    tokenize_fallback,
+                    deadline,
+                )
                 .await;
-                (url, settle_at_deadline(result, deadline))
+                (url, result)
             }
         })
         .buffer_unordered(8);
@@ -761,6 +1000,14 @@ pub(crate) fn http_tokenize_fallback(
                 ["tool_calls", "function_call"]
                     .iter()
                     .any(|field| message.get(field).is_some_and(|value| !value.is_null()))
+                    || message
+                        .get("content")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|parts| {
+                            parts.iter().any(|part| {
+                                part.get("type").and_then(serde_json::Value::as_str) != Some("text")
+                            })
+                        })
             }) {
                 return None;
             }
@@ -898,19 +1145,21 @@ pub(crate) async fn prepare_http_kv_inputs(
     budget: Duration,
     render_images: bool,
 ) -> WorkerTokenInputs {
-    let urls = workers
+    let unique_bases = workers
         .iter()
-        .map(|worker| worker.base_url().to_owned())
-        .collect();
-    let results = prepare_http_token_inputs(
+        .map(|worker| worker.base_url())
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+    let results = prepare_http_token_inputs_for_workers(
         client,
-        urls,
+        workers,
         body,
         route,
         headers,
         api_key,
         budget,
         render_images,
+        unique_bases > 2,
     )
     .await;
     let mut inputs = WorkerTokenInputs::new();
@@ -1548,18 +1797,29 @@ mod tests {
             {"role": "assistant", "content": "ok"},
             {"role": "user", "content": "c"}]})]
         );
-        // Tool and thinking blocks render on the worker; images and documents,
-        // including images nested in a tool_result, have no token cache identity.
+        // Tool and thinking blocks render on the worker for both `/v1/messages`
+        // and `/v1/chat/completions`; binary multimodal blocks (image, audio,
+        // video, document) are still rejected.
         let tool_turn = json!({"messages": [{"role": "assistant", "content": [
             {"type": "thinking", "thinking": "t"},
             {"type": "tool_use", "id": "t", "name": "f", "input": {}}]},
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t",
                 "content": [{"type": "text", "text": "done"}]}]}]});
         assert!(super::http_kv_input(&tool_turn, "/v1/messages", false).is_ok());
-        assert_eq!(
-            super::http_kv_input(&tool_turn, "/v1/chat/completions", false).err(),
-            Some("multimodal_input")
-        );
+        assert!(super::http_kv_input(&tool_turn, "/v1/chat/completions", false).is_ok());
+        assert!(super::http_tokenize_fallback(&tool_turn, "/v1/chat/completions").is_none());
+        for block in [
+            json!({"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}),
+            json!({"type": "input_audio", "input_audio": {"data": "AA==", "format": "wav"}}),
+            json!({"type": "video_url", "video_url": {"url": "https://example.com/v.mp4"}}),
+            json!({"type": "audio_url", "audio_url": {"url": "https://example.com/a.mp3"}}),
+        ] {
+            let body = json!({"messages": [{"role": "user", "content": [block]}]});
+            assert_eq!(
+                super::http_kv_input(&body, "/v1/chat/completions", false).err(),
+                Some("multimodal_input")
+            );
+        }
         for block in [
             json!({"type": "image", "source": {"type": "url", "url": "u"}}),
             json!({"type": "document", "source": {"type": "text", "data": "d"}}),
@@ -1761,6 +2021,133 @@ mod tests {
             assert_eq!(results[url].as_ref().err(), Some(&"preparation_timeout"));
         }
         assert_eq!(hits.load(Ordering::SeqCst), 8);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn single_render_shares_tokens_across_homogeneous_workers_and_retries_fallback() {
+        use super::prepare_http_token_inputs_for_workers;
+        use crate::core::{BasicWorker, Worker, WorkerType};
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        use serde_json::json;
+        use std::collections::HashMap;
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+
+        let calls = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let fail_w0 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let calls_ref = calls.clone();
+        let fail_ref = fail_w0.clone();
+        let app = Router::new().route(
+            "/{worker}/v1/chat/completions/render",
+            post(move |axum::extract::Path(worker): axum::extract::Path<String>| {
+                let calls_ref = calls_ref.clone();
+                let fail_ref = fail_ref.clone();
+                async move {
+                    calls_ref.lock().push(worker.clone());
+                    if worker == "w0" && fail_ref.load(Ordering::SeqCst) {
+                        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({})));
+                    }
+                    let ids = if worker.starts_with("other") {
+                        vec![99u32, 98, 97]
+                    } else {
+                        vec![10u32, 20, 30, 40]
+                    };
+                    (StatusCode::OK, Json(json!({"token_ids": ids})))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let make_worker = |name: &str, model: &str, load: usize| -> Arc<dyn Worker> {
+            let mut labels = HashMap::new();
+            labels.insert("model_id".to_owned(), model.to_owned());
+            let w = BasicWorker::new(format!("{base}/{name}"), WorkerType::Regular)
+                .with_labels(labels);
+            for _ in 0..load {
+                w.increment_load();
+            }
+            Arc::new(w)
+        };
+
+        // 4 homogeneous workers for model-a (w0 has lowest load=0, w1=1, w2=3, w3=5)
+        // plus 2 workers for model-b (other0=0, other1=2).
+        let workers = vec![
+            make_worker("w3", "model-a", 5),
+            make_worker("w1", "model-a", 1),
+            make_worker("w0", "model-a", 0),
+            make_worker("w2", "model-a", 3),
+            make_worker("other1", "model-b", 2),
+            make_worker("other0", "model-b", 0),
+        ];
+        let body = json!({
+            "model": "model-a",
+            "messages": [{"role": "user", "content": [
+                {"type": "thinking", "thinking": "plan"},
+                {"type": "text", "text": "hello"}
+            ]}]
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let results = prepare_http_token_inputs_for_workers(
+            &client,
+            &workers,
+            &body,
+            "/v1/chat/completions",
+            None,
+            None,
+            Duration::from_secs(2),
+            false,
+            true,
+        )
+        .await;
+
+        // Only 1 render per model signature (w0 for model-a, other0 for model-b)!
+        {
+            let mut recorded = calls.lock().clone();
+            recorded.sort();
+            assert_eq!(recorded, vec!["other0".to_owned(), "w0".to_owned()]);
+        }
+        for name in ["w0", "w1", "w2", "w3"] {
+            let url = format!("{base}/{name}");
+            assert_eq!(
+                results[&url].as_ref().unwrap().prompts.as_ref(),
+                &[vec![10u32, 20, 30, 40]]
+            );
+        }
+        for name in ["other0", "other1"] {
+            let url = format!("{base}/{name}");
+            assert_eq!(
+                results[&url].as_ref().unwrap().prompts.as_ref(),
+                &[vec![99u32, 98, 97]]
+            );
+        }
+
+        // Now fail primary w0 -> must automatically fall back to 2nd least-loaded w1
+        // and share tokens across all 4 workers in model-a!
+        calls.lock().clear();
+        fail_w0.store(true, Ordering::SeqCst);
+        let fallback_results = prepare_http_token_inputs_for_workers(
+            &client,
+            &workers[..4],
+            &body,
+            "/v1/chat/completions",
+            None,
+            None,
+            Duration::from_secs(2),
+            false,
+            true,
+        )
+        .await;
+        assert_eq!(*calls.lock(), vec!["w0".to_owned(), "w1".to_owned()]);
+        for name in ["w0", "w1", "w2", "w3"] {
+            let url = format!("{base}/{name}");
+            assert_eq!(
+                fallback_results[&url].as_ref().unwrap().prompts.as_ref(),
+                &[vec![10u32, 20, 30, 40]]
+            );
+        }
         server.abort();
     }
 

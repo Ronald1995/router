@@ -2,7 +2,7 @@
 
 use super::pd_types::{PdEndpoint, PdPrefillInput};
 use crate::backend::preprocess::{
-    http_cache_read_fallback, http_input_requires_render, prepare_http_token_inputs,
+    http_cache_read_fallback, http_input_requires_render, prepare_http_token_inputs_for_workers,
     router_token_inputs,
 };
 use crate::backend::WorkerAuth;
@@ -436,10 +436,10 @@ impl PdKvState {
             && self.all_priceable(decode_workers, request, &allow_credit);
         let auth = (headers, self.api_key.as_deref());
         let (prefill_results, decode_results) = tokio::join!(
-            self.tokenize(prefill_bases, request, route, auth, router_prompts),
+            self.tokenize_workers(prefill_workers, request, route, auth, router_prompts),
             async {
                 if decode_priced_here {
-                    self.tokenize(decode_bases, request, route, auth, router_prompts)
+                    self.tokenize_workers(decode_workers, request, route, auth, router_prompts)
                         .await
                 } else {
                     HashMap::new()
@@ -472,27 +472,34 @@ impl PdKvState {
         (prepared, prefill_prices, decode_prices)
     }
 
-    /// Render the request against each base, or reuse the router's own ids.
-    pub(super) async fn tokenize(
+    /// Render once per homogeneous worker signature, or reuse the router's own ids.
+    pub(super) async fn tokenize_workers(
         &self,
-        bases: Vec<String>,
+        workers: &[Arc<dyn Worker>],
         request: &Value,
         route: &str,
         (headers, api_key): (Option<&HeaderMap>, Option<&str>),
         router_prompts: Option<&Arc<[Vec<u32>]>>,
     ) -> HashMap<String, Result<crate::backend::preprocess::HttpTokenInput, &'static str>> {
         match router_prompts {
-            Some(prompts) => router_token_inputs(bases, request, prompts),
+            Some(prompts) => {
+                let bases = workers
+                    .iter()
+                    .map(|worker| worker.base_url().to_owned())
+                    .collect();
+                router_token_inputs(bases, request, prompts)
+            }
             None => {
-                prepare_http_token_inputs(
+                prepare_http_token_inputs_for_workers(
                     &self.client,
-                    bases,
+                    workers,
                     request,
                     route,
                     headers,
                     api_key,
                     self.prefix_preparation_timeout,
                     self.render_images,
+                    true,
                 )
                 .await
             }
@@ -641,7 +648,7 @@ impl PdKvState {
         }
         let auth = (headers, self.api_key.as_deref());
         let results = self
-            .tokenize(bases, request, route, auth, router_prompts)
+            .tokenize_workers(workers, request, route, auth, router_prompts)
             .await;
         self.decode_prices_from_results(
             kv,
