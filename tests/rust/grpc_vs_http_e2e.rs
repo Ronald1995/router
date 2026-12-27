@@ -81,6 +81,8 @@ fn test_config(worker_urls: Vec<String>) -> RouterConfig {
         enable_peer_l1_hint: false,
         cell_groups: Default::default(),
         cross_cell_peer_l1_hint: false,
+        local_prefix_keying: false,
+        prefill_load_token_unit: 0,
         session_affinity: vllm_router_rs::config::SessionAffinityMode::Off,
         session_affinity_ttl_secs: 7200,
         prefix_preparation_timeout_ms: 1000,
