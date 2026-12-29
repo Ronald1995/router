@@ -73,6 +73,7 @@ use crate::protocols::spec::cache_routing;
 use crate::tree::{PrefixMatchResult, Tree};
 use dashmap::DashMap;
 use rand::Rng;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::thread;
@@ -496,18 +497,54 @@ impl CacheAwarePolicy {
 
     /// Slice the leading `max_tokens` encoded tokens (plus any identity scope
     /// prefix) from a `cache_routing::token_ids_with_prefix` key.
-    fn token_home_prefix(key: &str, scope_prefix_len: usize, max_tokens: usize) -> &[u8] {
+    ///
+    /// For local-prefix-keyed chat requests (`--local-prefix-keying`), skips
+    /// past leading shared `tools` digests and `system` messages to the first
+    /// non-system message (`LOCAL_PREFIX_MSG_START_SENTINEL = 0xFFFF_FF03`,
+    /// encoded as `"ffffff03"`), bounded by its `LOCAL_PREFIX_MSG_END_SENTINEL`
+    /// (`"ffffff05"`) or `max_tokens`, so distinct multi-turn sessions sharing
+    /// identical `tools` and `system` prompts hash uniformly across workers
+    /// while preserving 100% identical Prefix-Home across Turn 1..N.
+    fn token_home_prefix(key: &str, scope_prefix_len: usize, max_tokens: usize) -> Cow<'_, [u8]> {
         if max_tokens == 0 {
-            return &[];
+            return Cow::Borrowed(&[]);
         }
         let header_end = scope_prefix_len.saturating_add(Self::TOKEN_HEADER_LEN);
         if key.len() <= header_end {
-            return &[];
+            return Cow::Borrowed(&[]);
         }
-        let end = header_end
-            .saturating_add(max_tokens.saturating_mul(Self::TOKEN_HEX_WIDTH))
-            .min(key.len());
-        &key.as_bytes()[..end]
+        let bytes = key.as_bytes();
+        let token_bytes = &bytes[header_end..];
+        let max_span = max_tokens.saturating_mul(Self::TOKEN_HEX_WIDTH);
+
+        // Scan token-aligned 8-byte hex words for LOCAL_PREFIX_MSG_START_SENTINEL ("ffffff03").
+        let (token_words, _) = token_bytes.as_chunks::<{ Self::TOKEN_HEX_WIDTH }>();
+        let msg_start_rel = token_words
+            .iter()
+            .position(|word| word == b"ffffff03")
+            .map(|idx| idx * Self::TOKEN_HEX_WIDTH);
+        if let Some(rel) = msg_start_rel {
+            let start = header_end + rel;
+            let limit = start.saturating_add(max_span).min(bytes.len());
+            // Cap at the end of the first non-system message ("ffffff05") if it
+            // ends before `max_tokens`, keeping Turn 1 and Turn 2..N identical
+            // even when the first user prompt is shorter than `prefix_home_tokens`.
+            let (msg_words, _) = bytes[start..limit].as_chunks::<{ Self::TOKEN_HEX_WIDTH }>();
+            let end = msg_words
+                .iter()
+                .position(|word| word == b"ffffff05")
+                .map_or(limit, |idx| start + (idx + 1) * Self::TOKEN_HEX_WIDTH);
+            if scope_prefix_len == 0 {
+                return Cow::Borrowed(&bytes[start..end]);
+            }
+            let mut scoped = Vec::with_capacity(scope_prefix_len + (end - start));
+            scoped.extend_from_slice(&bytes[..scope_prefix_len]);
+            scoped.extend_from_slice(&bytes[start..end]);
+            return Cow::Owned(scoped);
+        }
+
+        let end = header_end.saturating_add(max_span).min(bytes.len());
+        Cow::Borrowed(&bytes[..end])
     }
 
     /// Slice the leading `max_chars` UTF-8 characters from a legacy text key.
@@ -539,7 +576,7 @@ impl CacheAwarePolicy {
             return None;
         }
         self.cell_topology
-            .two_level_prefix_home(workers, healthy, prefix)
+            .two_level_prefix_home(workers, healthy, prefix.as_ref())
     }
 
     fn pick_best_rate_owner(

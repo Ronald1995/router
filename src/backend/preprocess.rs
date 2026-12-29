@@ -7,6 +7,7 @@ use crate::metrics::RouterMetrics;
 use crate::policies::WorkerTokenInputs;
 use http::HeaderMap;
 use reqwest::Client;
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -598,8 +599,75 @@ fn push_canonical_json(packer: &mut LocalPrefixPacker, value: &serde_json::Value
     }
 }
 
-fn push_chat_message(packer: &mut LocalPrefixPacker, message: &serde_json::Value) {
-    packer.push_sentinel(LOCAL_PREFIX_MSG_START_SENTINEL);
+fn update_canonical_json_hash(hasher: &mut Sha256, value: &serde_json::Value) {
+    match value {
+        serde_json::Value::Null => hasher.update(b"null"),
+        serde_json::Value::Bool(true) => hasher.update(b"true"),
+        serde_json::Value::Bool(false) => hasher.update(b"false"),
+        serde_json::Value::Number(n) => hasher.update(n.to_string().as_bytes()),
+        serde_json::Value::String(s) => {
+            hasher.update(b"\x01");
+            hasher.update(s.as_bytes());
+            hasher.update(b"\x02");
+        }
+        serde_json::Value::Array(items) => {
+            hasher.update(b"[");
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    hasher.update(b",");
+                }
+                update_canonical_json_hash(hasher, item);
+            }
+            hasher.update(b"]");
+        }
+        serde_json::Value::Object(map) => {
+            hasher.update(b"{");
+            let mut entries: Vec<(&str, &serde_json::Value)> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            entries.sort_unstable_by_key(|(k, _)| *k);
+            for (idx, (k, v)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    hasher.update(b",");
+                }
+                hasher.update(b"\x01");
+                hasher.update(k.as_bytes());
+                hasher.update(b"\x02:");
+                update_canonical_json_hash(hasher, v);
+            }
+            hasher.update(b"}");
+        }
+    }
+}
+
+/// Emit a compact, order-independent 4-word (128-bit) canonical digest for
+/// large shared metadata such as `tools` schemas so they never consume the
+/// leading `prefix_home_tokens` window and collide distinct sessions onto the
+/// same Prefix-Home worker.
+fn push_canonical_json_digest(packer: &mut LocalPrefixPacker, value: &serde_json::Value) {
+    let mut hasher = Sha256::new();
+    update_canonical_json_hash(&mut hasher, value);
+    let digest = hasher.finalize();
+    packer.flush();
+    let (chunks, _) = digest[..16].as_chunks::<4>();
+    for &chunk in chunks {
+        packer.out.push(u32::from_be_bytes(chunk));
+    }
+}
+
+fn is_system_message(message: &serde_json::Value) -> bool {
+    message
+        .as_object()
+        .and_then(|obj| obj.get("role"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|role| matches!(role, "system" | "developer"))
+}
+
+fn push_chat_message_with_sentinel(
+    packer: &mut LocalPrefixPacker,
+    message: &serde_json::Value,
+    start_sentinel: u32,
+) {
+    packer.push_sentinel(start_sentinel);
     let Some(obj) = message.as_object() else {
         push_canonical_json(packer, message);
         packer.push_sentinel(LOCAL_PREFIX_MSG_END_SENTINEL);
@@ -629,6 +697,10 @@ fn push_chat_message(packer: &mut LocalPrefixPacker, message: &serde_json::Value
     packer.push_sentinel(LOCAL_PREFIX_MSG_END_SENTINEL);
 }
 
+fn push_chat_message(packer: &mut LocalPrefixPacker, message: &serde_json::Value) {
+    push_chat_message_with_sentinel(packer, message, LOCAL_PREFIX_MSG_START_SENTINEL);
+}
+
 fn pack_chat_messages(
     fields: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<Arc<[Vec<u32>]>> {
@@ -637,6 +709,13 @@ fn pack_chat_messages(
         return None;
     }
     let mut packer = LocalPrefixPacker::with_capacity(messages.len().saturating_mul(32));
+    if let Some(tools) = fields
+        .get("tools")
+        .filter(|v| !v.is_null() && v.as_array().is_none_or(|arr| !arr.is_empty()))
+    {
+        packer.push_sentinel(LOCAL_PREFIX_TOOLS_SENTINEL);
+        push_canonical_json_digest(&mut packer, tools);
+    }
     if let Some(system) = fields.get("system").filter(|v| !v.is_null()) {
         packer.push_sentinel(LOCAL_PREFIX_SYSTEM_SENTINEL);
         if let Some(text) = system.as_str() {
@@ -645,15 +724,14 @@ fn pack_chat_messages(
             push_canonical_json(&mut packer, system);
         }
     }
-    if let Some(tools) = fields
-        .get("tools")
-        .filter(|v| !v.is_null() && v.as_array().is_none_or(|arr| !arr.is_empty()))
-    {
-        packer.push_sentinel(LOCAL_PREFIX_TOOLS_SENTINEL);
-        push_canonical_json(&mut packer, tools);
-    }
+    let mut seen_non_system = false;
     for message in messages {
-        push_chat_message(&mut packer, message);
+        if !seen_non_system && is_system_message(message) {
+            push_chat_message_with_sentinel(&mut packer, message, LOCAL_PREFIX_SYSTEM_SENTINEL);
+        } else {
+            seen_non_system = true;
+            push_chat_message(&mut packer, message);
+        }
     }
     let words = packer.finish();
     (!words.is_empty()).then(|| Arc::from([words]))
@@ -701,6 +779,13 @@ fn pack_responses_input(
 ) -> Option<Arc<[Vec<u32>]>> {
     let input = fields.get("input").filter(|v| !v.is_null())?;
     let mut packer = LocalPrefixPacker::with_capacity(64);
+    if let Some(tools) = fields
+        .get("tools")
+        .filter(|v| !v.is_null() && v.as_array().is_none_or(|arr| !arr.is_empty()))
+    {
+        packer.push_sentinel(LOCAL_PREFIX_TOOLS_SENTINEL);
+        push_canonical_json_digest(&mut packer, tools);
+    }
     if let Some(instructions) = fields
         .get("instructions")
         .and_then(serde_json::Value::as_str)
@@ -708,13 +793,6 @@ fn pack_responses_input(
     {
         packer.push_sentinel(LOCAL_PREFIX_SYSTEM_SENTINEL);
         packer.push_bytes(instructions.as_bytes());
-    }
-    if let Some(tools) = fields
-        .get("tools")
-        .filter(|v| !v.is_null() && v.as_array().is_none_or(|arr| !arr.is_empty()))
-    {
-        packer.push_sentinel(LOCAL_PREFIX_TOOLS_SENTINEL);
-        push_canonical_json(&mut packer, tools);
     }
     match input {
         serde_json::Value::String(text) if !text.is_empty() => {
@@ -3442,5 +3520,212 @@ mod tests {
             "/v1/chat/completions"
         )
         .is_none());
+    }
+
+    #[test]
+    fn local_prefix_home_balances_sessions_sharing_large_tools_and_system_prompt() {
+        use crate::core::{BasicWorker, WorkerType};
+        use crate::policies::{CacheAwareConfig, CacheAwarePolicy, KvRequestTokens};
+
+        // Shared 16+ KB tool schema + long shared system prompt that would previously
+        // fill the entire 256-word Prefix-Home window and collide every session on P0.
+        let shared_tools: Vec<serde_json::Value> = (0..24)
+            .map(|i| {
+                serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": format!("workspace_tool_{i:02}"),
+                        "description": "Execute a structured repository inspection and editing action with strict schema validation and deterministic output formatting.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string", "description": "Absolute file path inside workspace"},
+                                "query": {"type": "string", "description": "Search expression or symbol name"},
+                                "limit": {"type": "integer", "description": "Maximum result count"}
+                            },
+                            "required": ["path"]
+                        }
+                    }
+                })
+            })
+            .collect();
+        let shared_system =
+            "You are a highly capable autonomous coding assistant operating in a distributed multi-turn agentic environment. "
+                .repeat(40);
+
+        let workers: Vec<Arc<dyn Worker>> = vec![
+            Arc::new(BasicWorker::new("http://p0:19171@0".into(), WorkerType::Regular)),
+            Arc::new(BasicWorker::new("http://p0:19171@1".into(), WorkerType::Regular)),
+        ];
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            cache_threshold: 0.3,
+            balance_abs_threshold: 64,
+            balance_rel_threshold: 1.5,
+            eviction_interval_secs: 0,
+            max_tree_size: 1_000_000,
+        })
+        .with_prefix_home(256, 4);
+
+        let mut counts = [0usize; 2];
+        // Part A: Live stateful CacheAwarePolicy with 80 multi-turn sessions sharing
+        // the exact same large 24-tool schema (~16 KB). Before compacting `tools`
+        // into a 4-word canonical digest, every session shared >3,000 leading words
+        // and piled onto a single worker via both Prefix-Home and Radix Tree.
+        for sid in 0..80 {
+            let user_prompt = format!(
+                "Session {sid:03}: diagnose distributed KV cache imbalance in shard {sid} and inspect telemetry logs with unique payload token_{sid}_alpha_{sid}_beta."
+            );
+            let turn1 = serde_json::json!({
+                "model": "step5pro",
+                "tools": shared_tools,
+                "messages": [
+                    {"role": "user", "content": user_prompt}
+                ]
+            });
+            let turn2 = serde_json::json!({
+                "model": "step5pro",
+                "tools": shared_tools,
+                "messages": [
+                    {"role": "user", "content": user_prompt},
+                    {"role": "assistant", "content": "Checking transport bandwidth now."},
+                    {"role": "user", "content": "Apply fix."}
+                ]
+            });
+            let inputs1 =
+                prepare_local_cache_aware_kv_inputs(&workers, &turn1, "/v1/chat/completions")
+                    .unwrap();
+            let prep1 = policy
+                .prepare_selection(
+                    &workers,
+                    KvRequestTokens::PerWorker(&inputs1),
+                    Some("step5pro"),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let (home1, _) = policy
+                .select_prepared_with_hint(&workers, Some(&prep1), "prefill", true)
+                .unwrap();
+            counts[home1] += 1;
+
+            // Turn 2 must hit Turn 1's worker even if the other worker has lower load.
+            workers[home1].increment_load();
+            let inputs2 =
+                prepare_local_cache_aware_kv_inputs(&workers, &turn2, "/v1/chat/completions")
+                    .unwrap();
+            let prep2 = policy
+                .prepare_selection(
+                    &workers,
+                    KvRequestTokens::PerWorker(&inputs2),
+                    Some("step5pro"),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let (picked2, _) = policy
+                .select_prepared_with_hint(&workers, Some(&prep2), "prefill", true)
+                .unwrap();
+            workers[home1].decrement_load();
+            assert_eq!(
+                picked2, home1,
+                "Session {sid} Turn 2 must stay pinned to its Turn 1 worker"
+            );
+
+            // Verify strict multi-turn prefix preservation.
+            let p1 = build_local_cache_aware_prompts(&turn1, "/v1/chat/completions").unwrap();
+            let p2 = build_local_cache_aware_prompts(&turn2, "/v1/chat/completions").unwrap();
+            assert_eq!(&p2[0][..p1[0].len()], &p1[0][..]);
+        }
+
+        let max_c = counts[0].max(counts[1]);
+        let min_c = counts[0].min(counts[1]);
+        assert!(
+            min_c >= 25 && max_c <= 55,
+            "expected near-uniform 50/50 split across P0/P1 despite identical large tools, got {:?}",
+            counts
+        );
+
+        // Part B: Pure Prefix-Home placement when sessions ALSO share a huge 4.4 KB
+        // system prompt (using a fresh policy per session so Radix Tree doesn't mask
+        // Prefix-Home) must still distribute ~50/50 AND keep Turn 1 == Turn 2 Home.
+        let mut sys_counts = [0usize; 2];
+        for sid in 0..80 {
+            let fresh_policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+                cache_threshold: 0.3,
+                balance_abs_threshold: 64,
+                balance_rel_threshold: 1.5,
+                eviction_interval_secs: 0,
+                max_tree_size: 100_000,
+            })
+            .with_prefix_home(256, 4);
+            let user_prompt = format!("Short task {sid}");
+            let turn1 = serde_json::json!({
+                "model": "step5pro",
+                "tools": shared_tools,
+                "messages": [
+                    {"role": "system", "content": shared_system},
+                    {"role": "user", "content": user_prompt}
+                ]
+            });
+            let turn2 = serde_json::json!({
+                "model": "step5pro",
+                "tools": shared_tools,
+                "messages": [
+                    {"role": "system", "content": shared_system},
+                    {"role": "user", "content": user_prompt},
+                    {"role": "assistant", "content": "Working on it."},
+                    {"role": "user", "content": "Done yet?"}
+                ]
+            });
+            let inputs1 =
+                prepare_local_cache_aware_kv_inputs(&workers, &turn1, "/v1/chat/completions")
+                    .unwrap();
+            let prep1 = fresh_policy
+                .prepare_selection(
+                    &workers,
+                    KvRequestTokens::PerWorker(&inputs1),
+                    Some("step5pro"),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let (home1, _) = fresh_policy
+                .select_prepared_with_hint(&workers, Some(&prep1), "prefill", true)
+                .unwrap();
+            sys_counts[home1] += 1;
+
+            let fresh_policy2 = CacheAwarePolicy::with_config(CacheAwareConfig {
+                cache_threshold: 0.3,
+                balance_abs_threshold: 64,
+                balance_rel_threshold: 1.5,
+                eviction_interval_secs: 0,
+                max_tree_size: 100_000,
+            })
+            .with_prefix_home(256, 4);
+            let inputs2 =
+                prepare_local_cache_aware_kv_inputs(&workers, &turn2, "/v1/chat/completions")
+                    .unwrap();
+            let prep2 = fresh_policy2
+                .prepare_selection(
+                    &workers,
+                    KvRequestTokens::PerWorker(&inputs2),
+                    Some("step5pro"),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let (home2, _) = fresh_policy2
+                .select_prepared_with_hint(&workers, Some(&prep2), "prefill", true)
+                .unwrap();
+            assert_eq!(
+                home2, home1,
+                "Session {sid} Turn 2 Prefix-Home must match Turn 1 despite short user prompt and long shared system"
+            );
+        }
+        assert!(
+            sys_counts[0].min(sys_counts[1]) >= 25 && sys_counts[0].max(sys_counts[1]) <= 55,
+            "expected near-uniform 50/50 Prefix-Home split despite shared tools+system, got {:?}",
+            sys_counts
+        );
     }
 }
